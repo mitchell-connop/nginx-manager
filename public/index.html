@@ -484,6 +484,11 @@
           <div class="rl-setup" id="ds-card"></div>
 
           <div class="section-header" style="margin-top:26px">
+            <span class="section-title">Client addresses</span>
+          </div>
+          <div class="rl-setup" id="rip-card"></div>
+
+          <div class="section-header" style="margin-top:26px">
             <span class="section-title">Forward proxies <span class="badge badge-info" id="fp-req" style="margin-left:6px;text-transform:none;letter-spacing:0"></span></span>
             <button class="op-only btn-primary btn-sm" id="fp-add" onclick="openFwdModal()">＋ Add Forward Proxy</button>
           </div>
@@ -1392,6 +1397,33 @@
   </div>
 </div>
 
+<!-- ── CLIENT ADDRESSES (real IP behind a proxy) ── -->
+<div class="modal-backdrop" id="rip-modal">
+  <div class="modal modal-wide">
+    <h3>🌐 Client addresses behind a proxy</h3>
+    <p style="font-size:.84rem;color:var(--text-dim);margin:-6px 0 12px">
+      Only needed when something sits in front of this server — Cloudflare, a tunnel, another load balancer. Requests <em>from the addresses
+      listed here</em> take the client address from the header; everyone else keeps their own, so nobody can forge it.
+      Fixes access logs, rate limits, allow/deny and WAF events. Written to <span class="mono" id="rip-file"></span>.</p>
+    <div class="form-row">
+      <div class="form-group"><label>Header the proxy sets</label><select id="rip-header" onchange="ripPreview()"></select></div>
+      <div class="form-group"><label>Label (optional)</label><input type="text" id="rip-label" maxlength="60" placeholder="Cloudflare" oninput="ripPreview()"></div>
+    </div>
+    <div class="form-group"><label>Trusted proxy addresses / ranges <span class="req">*</span></label>
+      <textarea id="rip-trusted" rows="6" class="mono" style="width:100%" placeholder="192.0.2.10&#10;198.51.100.0/24" oninput="ripPreview()"></textarea>
+      <div class="form-hint">One per line. <button class="btn-secondary btn-xs" onclick="ripCloudflare()">Load Cloudflare's current ranges</button>
+        (use with header <code>CF-Connecting-IP</code>; re-load now and then — Cloudflare adds ranges rarely).</div></div>
+    <div class="toggle-group"><label for="rip-rec">Skip every trusted hop in X-Forwarded-For (proxy chains)</label>
+      <label class="toggle"><input type="checkbox" id="rip-rec" checked onchange="ripPreview()"><span class="toggle-slider"></span></label></div>
+    <pre class="preview-pane" id="rip-preview" style="white-space:pre;overflow:auto;max-height:220px"></pre>
+    <div class="modal-actions">
+      <button class="btn-secondary" onclick="document.getElementById('rip-modal').classList.remove('open')">Cancel</button>
+      <button class="btn-primary" onclick="ripSave(false)">💾 Save</button>
+      <button class="btn-success" onclick="ripSave(true)">📤 Save &amp; Apply</button>
+    </div>
+  </div>
+</div>
+
 <!-- ── APPLY CHOICE (grouped servers) ── -->
 <div class="modal-backdrop" id="apply-modal">
   <div class="modal">
@@ -1490,7 +1522,7 @@ function initSocket() {
     if (mc) { mc.log = [...(mc.log || []), line].slice(-50); const el = document.getElementById(`mclog-${cssId(id)}`); if (el) { el.textContent = mc.log.join('\n'); el.scrollTop = el.scrollHeight; } }
   });
   S.socket.on('files', debounce(({ agentId } = {}) => {
-    if (agentId === S.currentAgentId) { loadConfigs(); loadCerts(); loadSites(); loadForwardProxies(); loadStreams(); loadDefaultServer(); }
+    if (agentId === S.currentAgentId) { loadConfigs(); loadCerts(); loadSites(); loadForwardProxies(); loadStreams(); loadDefaultServer(); loadRealIp(); }
   }, 300));
 }
 
@@ -1717,7 +1749,7 @@ async function selectAgent(id) {
   S.uv.data = null; S.uv.scope = 'server';
   switchTab('builder');
   loadCves();
-  await Promise.all([loadSites(), loadCerts(), loadConfigs(), loadForwardProxies(), loadStreams(), loadDefaultServer()]);
+  await Promise.all([loadSites(), loadCerts(), loadConfigs(), loadForwardProxies(), loadStreams(), loadDefaultServer(), loadRealIp()]);
 }
 
 function currentAgent() { return S.agents.find(a => a.id === S.currentAgentId); }
@@ -3529,6 +3561,72 @@ async function dsRemove() {
   toast('Removal staged — click Apply to push', 'info');
 }
 
+// ─── Client addresses (real IP) ───────────────────────
+let _ripTimer = null;
+async function loadRealIp() {
+  const id = S.currentAgentId; if (!id) return;
+  const d = await apiFetch(`/api/agents/${id}/realip`);
+  if (!d || d.error || id !== S.currentAgentId) return;
+  S.rip = d;
+  const s = d.settings, src = d.sources;
+  const pend = d.fileStatus && d.fileStatus !== 'live' ? ' <span class="badge badge-warn">unapplied</span>' : '';
+  const seen = !src.total ? 'No request log from this server yet (Log → Connections) to show where requests come from.'
+    : `Last ${src.total} requests came from ${src.distinct} address${src.distinct === 1 ? '' : 'es'} (top: ${src.top.slice(0, 3).map(t => `${esc(t.ip)} ${Math.round(t.n * 100 / src.total)}%`).join(', ')}).`
+      + (src.verdict === 'proxied' && !s ? ' <strong style="color:var(--warn)">Almost all traffic comes from one outside address — if that is a proxy or tunnel, set it up here.</strong>' : '');
+  const conf = d.conflicts.length ? ` <strong style="color:var(--warn)">Also set elsewhere: ${d.conflicts.slice(0, 3).map(c => `${esc(c.file.split('/').pop())}:${c.line}`).join(', ')}.</strong>` : '';
+  document.getElementById('rip-card').innerHTML = `<span class="grow">${s
+      ? `🟢 Client address taken from <strong>${esc(s.header)}</strong> for requests from ${s.trusted.length} trusted ${s.label ? esc(s.label) + ' ' : ''}range${s.trusted.length === 1 ? '' : 's'}.${pend}`
+      : '⚪ Clients connect directly — their own address is used.'} <span style="color:var(--text-dim)">${seen}</span>${conf}</span>
+    <button class="btn-${s ? 'secondary' : 'secondary'} btn-sm op-only" onclick="openRipModal()">${s ? 'Change' : 'Behind a proxy?'}</button>
+    ${s ? '<button class="btn-secondary btn-sm op-only" onclick="ripRemove()">Remove</button>' : ''}`;
+}
+function openRipModal() {
+  const s = S.rip.settings || { header: 'X-Forwarded-For', trusted: [], recursive: true, label: '' };
+  document.getElementById('rip-file').textContent = S.rip.path;
+  document.getElementById('rip-header').innerHTML = S.rip.headers.map(h => `<option${h === s.header ? ' selected' : ''}>${esc(h)}</option>`).join('');
+  document.getElementById('rip-label').value = s.label || '';
+  document.getElementById('rip-trusted').value = s.trusted.join('\n');
+  document.getElementById('rip-rec').checked = s.recursive !== false;
+  document.getElementById('rip-modal').classList.add('open');
+  ripPreview(0);
+}
+function ripBody() {
+  return { enabled: true, settings: { header: document.getElementById('rip-header').value, label: document.getElementById('rip-label').value.trim(),
+    trusted: document.getElementById('rip-trusted').value.split(/[\s,]+/).filter(Boolean), recursive: document.getElementById('rip-rec').checked } };
+}
+function ripPreview(delay = 250) {
+  clearTimeout(_ripTimer);
+  _ripTimer = setTimeout(async () => {
+    const r = await apiFetch(`/api/agents/${S.currentAgentId}/realip/preview`, { method: 'POST', body: ripBody() });
+    const pre = document.getElementById('rip-preview');
+    if (!r || r.error) { pre.innerHTML = `<span style="color:var(--warn)">⚠ ${esc(r?.error || 'preview unavailable')}</span>`; return; }
+    pre.innerHTML = colorDiff(r.diff || '');
+  }, delay);
+}
+async function ripCloudflare() {
+  const r = await apiFetch('/api/realip/cloudflare', { method: 'POST', body: {} });
+  if (!r?.ranges) { toast(`❌ ${r?.error || 'Could not fetch Cloudflare ranges'}`, 'error'); return; }
+  document.getElementById('rip-trusted').value = r.ranges.join('\n');
+  document.getElementById('rip-header').value = 'CF-Connecting-IP';
+  if (!document.getElementById('rip-label').value) document.getElementById('rip-label').value = 'Cloudflare';
+  toast(`Loaded ${r.ranges.length} Cloudflare ranges`, 'success');
+  ripPreview(0);
+}
+async function ripSave(apply) {
+  const r = await apiFetch(`/api/agents/${S.currentAgentId}/realip`, { method: 'PUT', body: ripBody() });
+  if (!r?.ok) { toast(`❌ ${r?.error || 'failed'}`, 'error'); return; }
+  document.getElementById('rip-modal').classList.remove('open');
+  await Promise.all([loadRealIp(), loadConfigs(), loadAgents()]);
+  if (apply) doApply('Client addresses'); else toast('Saved — click Apply to push', 'success');
+}
+async function ripRemove() {
+  if (!confirm('Stop taking the client address from the proxy header? Logs, limits and the WAF will see the proxy\'s address again.')) return;
+  const r = await apiFetch(`/api/agents/${S.currentAgentId}/realip`, { method: 'PUT', body: { enabled: false } });
+  if (!r?.ok) { toast(`❌ ${r?.error || 'failed'}`, 'error'); return; }
+  await Promise.all([loadRealIp(), loadConfigs(), loadAgents()]);
+  toast('Removal staged — click Apply to push', 'info');
+}
+
 // ─── SETTINGS: directory sign-in (LDAP / RADIUS) ──────
 const LDAP_PRESETS = {
   ad: { userFilter: '(|(sAMAccountName={{username}})(userPrincipalName={{upn}}))', userTemplate: '{{username}}@example.com', nested: true },
@@ -3789,6 +3887,10 @@ function renderWaf() {
     const r = sv.report;
     state += `<div style="margin-top:6px;${['mismatch', 'error'].includes(sv.state) ? 'color:#d03b3b;font-weight:600' : ''}">${icon} Server: ${esc(sv.message || '')}${r && sv.state === 'ok' ? ` libmodsecurity ${esc(r.lib)}, connector ${esc(r.connector)}.` : ''}</div>`;
   }
+  if (d.enabled && d.outdated?.length && !d.pending) {
+    state += `<div style="margin-top:6px">🔄 This version of nginx-manager writes its WAF files differently (${d.outdated.map(n => esc(n.split('/').pop())).join(', ')} — e.g. no request headers in the audit log).
+      <button class="btn-secondary btn-xs op-only" onclick="wafRefresh()">Update (stage)</button> — also included in your next Apply.</div>`;
+  }
   document.getElementById('waf-setup').innerHTML = `<span class="grow">${state}</span>${btns}${d.installScript ? '<button class="btn-secondary btn-sm" onclick="wafInstall()">Install script</button>' : ''}`;
   if (!d.enabled) { document.getElementById('waf-body').innerHTML = ''; return; }
 
@@ -3808,30 +3910,44 @@ function renderWaf() {
     </div>
     <div class="toggle-group"><label for="waf-resp">Inspect responses (CRS data-leak rules; more CPU)</label>
       <label class="toggle"><input type="checkbox" id="waf-resp"${s.responseBody ? ' checked' : ''}><span class="toggle-slider"></span></label></div>
+    <div class="toggle-group"><label for="waf-hdrs">Log request headers in the audit log on the server <span style="color:var(--warn)">— includes cookies and Authorization tokens</span></label>
+      <label class="toggle"><input type="checkbox" id="waf-hdrs"${s.auditHeaders ? ' checked' : ''}><span class="toggle-slider"></span></label></div>
+    <div class="form-hint" style="margin:-4px 0 10px">Off (recommended): the audit log keeps the request line and the rule matches only. Matched values of cookies, auth headers and
+      password/token parameters are masked before events leave the server either way.</div>
     <button class="btn-secondary btn-sm op-only" onclick="wafSaveSettings()">💾 Save (stage)</button></div>`;
 
   const sites = `<div class="uv-card"><h4>Sites</h4>
     <div class="sub">Turn the WAF on per site and, if needed, give a site its own mode. Start in Detect only, watch the events below, add exclusions
       for false positives, then switch the site to Block.</div>
-    ${!d.sites.length ? '<div style="font-size:.82rem;color:var(--text-dim)">No sites found in the config.</div>' : `<table class="cve-table"><thead><tr><th>Site</th><th>WAF</th><th>Mode</th><th>Exclusions</th><th>Events</th></tr></thead><tbody>${
+    ${!d.sites.length ? '<div style="font-size:.82rem;color:var(--text-dim)">No sites found in the config.</div>' : `<table class="cve-table"><thead><tr><th>Site</th><th>WAF</th><th>Mode</th><th>Exclusions</th><th>Events</th><th>Ready to block?</th></tr></thead><tbody>${
       d.sites.map((x, i) => `<tr><td><div style="font-weight:600">${esc(x.label)}</div><div class="mono" style="font-size:.72rem;color:var(--text-dim)">${esc(x.serverName)} · ${esc(x.confPath.split('/').pop())}</div>
           ${x.builderManaged ? '<div style="font-size:.72rem;color:var(--warn)">legacy Builder site — convert it to a reverse proxy to use the WAF</div>' : ''}
           ${x.on && !x.ownRules ? `<div style="font-size:.72rem;color:var(--warn)">uses its own rules file (${esc(x.rulesFile || 'none')}) — switch off and on to use nginx-manager's</div>` : ''}</td>
         <td><label class="toggle"><input type="checkbox" class="op-only"${x.on ? ' checked' : ''}${x.builderManaged ? ' disabled' : ''} onchange="wafSite(${i},{enabled:this.checked})"><span class="toggle-slider"></span></label></td>
         <td><select onchange="wafSite(${i},{mode:this.value})"${x.builderManaged ? ' disabled' : ''}>${Object.entries(WAF_MODES).map(([k, l]) => opt(k, k === 'inherit' ? `${l} (${gm})` : l, x.mode)).join('')}</select></td>
         <td>${x.exclusions} <button class="btn-secondary btn-xs" onclick="wafRules('site:${esc(x.key)}')"${x.builderManaged ? ' disabled' : ''}>Edit</button></td>
-        <td class="mono">${x.events || 0}</td></tr>`).join('')}</tbody></table>`}</div>`;
+        <td class="mono">${x.events || 0}</td><td style="font-size:.76rem">${wafReady(x, i)}</td></tr>`).join('')}</tbody></table>`}</div>`;
 
   const global = `<div class="uv-card"><h4>Exclusions for all sites</h4>
     <div class="sub">Loaded before the CRS rules (runtime exclusions: <code>ctl:ruleRemoveById</code>…) or after them (<code>SecRuleRemoveById</code>,
       <code>SecRuleUpdateTargetById</code>). Site-specific ones belong in the site's own file (Sites → Edit).</div>
     <button class="btn-secondary btn-sm" onclick="wafRules('before')">Before CRS</button> <button class="btn-secondary btn-sm" onclick="wafRules('after')">After CRS</button></div>`;
 
-  const top = d.topRules.length ? `<div class="uv-card"><h4>Most-hit rules</h4><div class="sub">Since nginx-manager last started. A rule hitting one site's normal traffic over and over is usually a false positive.</div>
-    <table class="cve-table"><thead><tr><th>Rule</th><th>Site</th><th>Hits</th><th>Paths</th><th></th></tr></thead><tbody>${d.topRules.map(r => `<tr>
-      <td><span class="mono">${esc(r.id)}</span><div style="font-size:.74rem;color:var(--text-dim)">${esc(r.msg)}</div></td><td class="mono">${esc(r.host || '—')}</td><td class="mono">${r.count}</td>
-      <td class="mono" style="font-size:.74rem">${r.paths.map(esc).join('<br>')}</td>
-      <td><button class="btn-secondary btn-xs op-only" onclick="wafExOpenTop('${esc(r.host)}','${esc(r.id)}')">Exclude…</button></td></tr>`).join('')}</tbody></table></div>` : '';
+  const HINT = { 'likely-fp': ['badge-info', 'likely false positive', 'Same match from your own network or from many clients — usually the app itself'],
+    investigate: ['badge-danger', 'investigate', 'One outside address — could be a probe'], review: ['badge-warn', 'review', ''], excluded: ['badge-success', 'excluded', 'Already covered by an exclusion (seen before it went live)'] };
+  const top = d.groups.length ? `<div class="uv-card"><h4>False-positive groups <span style="font-weight:400;font-size:.78rem;color:var(--text-dim)">last ${d.groupDays} days</span></h4>
+    <div class="sub">Events folded by site, rule, what it matched and page. The same match again and again on normal traffic is usually a false
+      positive — <b>Exclude</b> opens the narrowest exclusion for it (this parameter, this page). Hints are a guide, not a verdict.</div>
+    <div style="overflow-x:auto;max-height:520px;overflow-y:auto"><table class="cve-table"><thead><tr><th>Site</th><th>Rule</th><th>Matched in</th><th>Page</th><th>Hits</th><th>Clients</th><th>Last</th><th></th></tr></thead><tbody>${d.groups.map((g, i) => {
+      const h = HINT[g.hint] || HINT.review;
+      return `<tr${g.covered ? ' style="opacity:.6"' : ''}><td class="mono" style="font-size:.74rem">${esc(g.host || '—')}</td>
+      <td><span class="mono">${esc(g.ruleId)}</span> <span class="badge ${h[0]}" title="${esc(h[2])}">${h[1]}</span><div style="font-size:.74rem;color:var(--text-dim)">${esc(g.msg)}</div></td>
+      <td class="mono" style="font-size:.74rem" title="${esc(g.sample || '')}">${esc(g.target || '(whole request)')}</td>
+      <td class="mono" style="font-size:.74rem;word-break:break-all">${esc(g.methods.join('/'))} ${esc(g.path)}</td>
+      <td class="mono">${g.count}${g.wouldBlock ? `<div style="font-size:.7rem;color:var(--warn)">${g.wouldBlock} over threshold</div>` : ''}</td>
+      <td style="font-size:.74rem">${g.ips}${g.lan ? ` <span style="color:var(--text-dim)">(${g.lan === g.count ? 'all' : g.lan} LAN)</span>` : ''}</td>
+      <td style="white-space:nowrap;font-size:.74rem">${esc(rlAgo(g.last))}</td>
+      <td>${g.covered ? '' : `<button class="btn-secondary btn-xs op-only" onclick="wafExGroup(${i})">Exclude…</button>`}</td></tr>`; }).join('')}</tbody></table></div></div>` : '';
 
   const evs = d.events;
   const events = `<div class="uv-card"><h4>Recent events</h4>
@@ -3868,8 +3984,12 @@ async function wafSaveSettings() {
   const v = id => document.getElementById(id).value;
   const r = await apiFetch(`/api/agents/${S.currentAgentId}/waf/settings`, { method: 'PUT', body: {
     mode: v('waf-mode'), paranoia: +v('waf-pl'), inbound: +v('waf-in'), outbound: +v('waf-out'), bodyLimitMb: +v('waf-body-mb'),
-    responseBody: document.getElementById('waf-resp').checked } });
+    responseBody: document.getElementById('waf-resp').checked, auditHeaders: document.getElementById('waf-hdrs').checked } });
   wafStaged(r, 'WAF settings saved');
+}
+async function wafRefresh() {
+  const r = await apiFetch(`/api/agents/${S.currentAgentId}/waf/refresh`, { method: 'POST', body: {} });
+  wafStaged(r, `WAF files updated (${r?.staged || 0})`);
 }
 async function wafSite(i, change) {
   const x = S.waf.sites[i];
@@ -3905,10 +4025,22 @@ function wafExOpen(i) {
   if (!rules.length) { toast('Only the anomaly-score rule matched here — nothing specific to exclude', 'info'); return; }
   wafExShow({ host: e.host, path: e.path, rules, req: `${e.method} ${e.path} on ${e.host || 'unknown host'}` });
 }
-function wafExOpenTop(host, id) {
-  const r = S.waf.topRules.find(x => x.host === host && x.id === id);
-  const ev = S.waf.events.find(e => e.host === host && e.rules.some(x => x.id === id));
-  wafExShow({ host, path: r?.paths[0] || '/', rules: [ev?.rules.find(x => x.id === id) || { id, msg: r?.msg || '', data: '' }], req: `${r?.count || 0} hits on ${host}` });
+function wafExGroup(i) {
+  const g = S.waf.groups[i];
+  wafExShow({ host: g.host, path: g.path, rules: [{ id: g.ruleId, msg: g.msg, data: g.sample || (g.target ? `found within ${g.target}` : '') }],
+    req: `${g.count} hits on ${g.host || 'unknown host'} ${g.path}${g.target ? ` (${g.target})` : ''}`, exact: true });
+}
+function wafReady(x, i) {
+  const r = x.ready || {};
+  const ago = t => t ? esc(rlAgo(t)) : '';
+  switch (r.state) {
+    case 'off': return '<span style="color:var(--text-dim)">—</span>';
+    case 'blocking': return '<span class="badge badge-success">blocking</span>';
+    case 'ready': return `<span class="badge badge-success" title="No request would have been blocked in the ${r.days} days watched since the WAF rules last changed">✅ looks ready</span>
+      <button class="btn-secondary btn-xs op-only" onclick="wafSite(${i},{mode:'block'})">Block now</button>`;
+    case 'review': return `<span class="badge badge-warn">⚠ ${r.wouldBlock} would be blocked</span><div style="color:var(--text-dim)">since ${r.since ? ago(r.since) : 'start'}, last ${ago(r.lastWouldBlock)} — check the groups below</div>`;
+    default: return `<span class="badge badge-info">⏳ watching</span><div style="color:var(--text-dim)">${r.since ? `${r.days} of ${r.needDays} days ${r.partial ? 'of events kept' : 'since the last change'}` : 'no applied WAF change on record yet'}, nothing over the threshold</div>`;
+  }
 }
 function wafExShow(ctx) {
   const site = S.waf.sites.find(x => x.serverName.split(/\s+/).includes(ctx.host));
@@ -3922,6 +4054,8 @@ function wafExShow(ctx) {
   document.getElementById('waf-ex-what').value = 'rule';
   document.getElementById('waf-ex-target').value = '';
   wafExTargetFromRule();
+  // from a group: offer the narrowest form — this target on this page
+  if (ctx.exact && ctx.path) { document.getElementById('waf-ex-where').value = 'path'; document.getElementById('waf-ex-path').value = ctx.path; }
   wafExUi(); wafExPreview();
   document.getElementById('waf-ex-modal').classList.add('open');
 }

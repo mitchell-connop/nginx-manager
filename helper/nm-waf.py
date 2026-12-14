@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.1"
+VERSION = "1.2"
 CONFIG = sys.argv[1] if len(sys.argv) > 1 else "/etc/nginx/nginx-manager/modsec/forwarder.json"
 HOSTNAME = socket.gethostname().split(".")[0] or "nginx"
 MAX_PER_SEC = 20           # flood guard: an attack burst is summarised, not relayed line by line
@@ -47,6 +47,24 @@ def header(headers, name):
     return ""
 
 
+# Secrets in matched data are masked here, before anything leaves the server (same rules as lib/modsec.js)
+SECRET_TARGET = re.compile(
+    r"^(?:REQUEST_COOKIES(?:_NAMES)?(?::|$)"
+    r"|REQUEST_HEADERS:(?:authorization|proxy-authorization|cookie|x-api-key|x-auth-token|x-emby-token|x-emby-authorization|x-mediabrowser-token)$"
+    r"|(?:ARGS|ARGS_GET|ARGS_POST|ARGS_NAMES|REQUEST_HEADERS|XML|JSON):.*(?:pass|pwd|token|secret|api_?key|apikey|auth|session|sid|otp|totp|code|credential|private))",
+    re.I)
+MATCHED = re.compile(r"^Matched Data: ([\s\S]*?) found within ([A-Za-z_]+(?::[^:\s]*)?): ([\s\S]*)$")
+TXID = re.compile(r"^[0-9a-f]{32}-(.+)$")
+
+
+def redact(data):
+    s = "" if data is None else str(data)
+    m = MATCHED.match(s)
+    if not m:
+        return "[masked]" if re.search(r"(?:authorization|cookie|password|token)\s*[:=]", s, re.I) else s
+    return "Matched Data: [masked] found within %s: [masked]" % m.group(2) if SECRET_TARGET.match(m.group(2)) else s
+
+
 def summarise(rec):
     t = rec.get("transaction") or {}
     req = t.get("request") or {}
@@ -60,7 +78,7 @@ def summarise(rec):
         rules.append({
             "id": rid,
             "msg": clip(m.get("message"), 200),
-            "data": clip(d.get("data"), 200),
+            "data": clip(redact(d.get("data")), 200),
             "sev": str(d.get("severity") or ""),
             "tags": [x for x in (d.get("tags") or []) if isinstance(x, str) and x.startswith(("attack-", "paranoia-level/"))][:4],
         })
@@ -74,7 +92,8 @@ def summarise(rec):
         "id": clip(t.get("unique_id"), 64),
         "ts": clip(t.get("time_stamp"), 40),
         "ip": clip(t.get("client_ip"), 64),
-        "host": clip(header(req.get("headers"), "host"), 200),
+        # request headers aren't logged by default; the host then comes from modsecurity_transaction_id "$request_id-$host"
+        "host": clip(header(req.get("headers"), "host") or (TXID.match(str(t.get("unique_id") or "")) or [None, ""])[1], 200),
         "method": clip(req.get("method"), 16),
         "path": clip(uri.split("?", 1)[0], 300),
         "status": res.get("http_code") or 0,

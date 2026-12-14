@@ -276,6 +276,10 @@ Re-run the script if the manager's address changes.
 
 A backend's row also shows how the other group members see it — useful when only one LB can't reach something.
 
+### Client addresses behind a proxy
+
+If Cloudflare, a tunnel or another load balancer sits in front of nginx, every request comes from the proxy's address, so logs, rate limits, allow/deny and WAF events all see one client. **Builder → Client addresses → Behind a proxy?** writes `conf.d/00-nginx-manager-realip.conf` (`set_real_ip_from` + `real_ip_header` + `real_ip_recursive`) — the real address is taken from the header **only for requests from the trusted ranges**, so nobody else can forge it (`0.0.0.0/0` is refused). *Load Cloudflare's current ranges* fetches cloudflare.com/ips-v4 and ips-v6. The card shows where the server's recent requests come from, and warns when nearly all of them come from one outside address. Not needed when clients connect directly (e.g. a router port-forward to the VIP).
+
 ### Web application firewall (ModSecurity)
 
 1. **WAF tab → Install script** (admin): run it as root on each nginx server — on a load-balancer pair, the standby first. It installs:
@@ -292,6 +296,10 @@ A backend's row also shows how the other group members see it — useful when on
 4. Watch **Recent events** / **Most-hit rules**; for a false positive click **Exclude…** — it writes `SecRuleRemoveById`, `SecRuleUpdateTargetById` or a path-scoped `ctl:` rule into the right file. Then switch the site to **Block**.
 5. Each **Visual Builder** site card shows its WAF state (`🧱 WAF · detect only`, `block`, `off`; `*` = the site overrides the server default), and the reverse-proxy popup has a WAF switch + mode, so new sites can start protected. A card's *unapplied* badge reflects that site only (hover for its diff), even when several sites share one file.
 6. The forwarder reports every minute which nginx version the module was built for, the CRS version and the last install/rebuild error. If an nginx upgrade leaves the module out of step (nginx would refuse to start), the WAF tab and the Builder show a red warning and the **WAF module** alert fires. Events are kept across manager restarts (`data/waf-events.json`).
+7. **False-positive groups** fold events by site + rule + what it matched + page, with a hint (*likely false positive* when it's your own devices or many clients, *investigate* for a single outside address) and an **Exclude…** that pre-fills the narrowest exclusion (that parameter on that page). Groups already covered by an exclusion are greyed out.
+8. **Ready to block?** per site: how many requests would have been blocked since the WAF rules last changed, and how many days have been watched; after 7 quiet days it shows *looks ready* with a **Block now** button. Only the stretch the manager has events for counts.
+
+**Privacy.** By default the audit log on the server keeps the request line and the rule matches only, no request headers, so cookies and `Authorization` tokens never reach the disk (the site name travels in `modsecurity_transaction_id "$request_id-$host"`). *Log request headers* in the Engine settings turns them back on. Matched values of cookies, auth headers and password/token/key parameters are masked by the forwarder before events leave the server, and again by the manager. Query strings are not sent to the manager, but stay in the on-server audit log as they do in nginx's own access log.
 
 Rule files are checked by `nginx -t` on apply, so a mistake rolls the apply back. `Include`, remote rules, `@inspectFile`, `exec` and log/directory directives are refused in user rules. **Disable** removes the WAF from every site and stops loading the rules; the exclusion files stay on the server for next time.
 

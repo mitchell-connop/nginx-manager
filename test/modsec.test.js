@@ -214,3 +214,70 @@ print(json.dumps(w.heartbeat()))`;
   assert.match(h.error, /module build failed/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('audit log keeps no request headers unless asked; host travels in the transaction id', () => {
+  assert.match(m.mainRules(D, {}), /^SecAuditLogParts AHZ$/m);
+  assert.match(m.mainRules(D, { auditHeaders: true }), /^SecAuditLogParts ABHZ$/m);
+  assert.match(m.httpConf(D), /^modsecurity_transaction_id "\$request_id-\$host";$/m);
+  assert.strictEqual(m.hostFromTxId('0123456789abcdef0123456789abcdef-media.example.com'), 'media.example.com');
+  assert.strictEqual(m.hostFromTxId('170000000.123'), '');
+  const ev = m.normaliseEvent('a1', { id: '0123456789abcdef0123456789abcdef-Media.Example.com', ip: '192.0.2.5', path: '/', rules: [{ id: '942100', data: 'Matched Data: x found within REQUEST_COOKIES:sid: secretvalue' }] });
+  assert.strictEqual(ev.host, 'media.example.com');
+  assert.ok(!JSON.stringify(ev).includes('secretvalue'));
+});
+
+test('secrets in matched data are masked, ordinary matches kept', () => {
+  for (const t of ['REQUEST_COOKIES:sid', 'REQUEST_HEADERS:Authorization', 'REQUEST_HEADERS:X-Emby-Authorization', 'ARGS:password', 'ARGS_POST:api_key', 'ARGS:otp_code', 'JSON:user.token']) {
+    assert.strictEqual(m.redactData(`Matched Data: abc found within ${t}: abc123`), `Matched Data: [masked] found within ${t}: [masked]`, t);
+  }
+  assert.strictEqual(m.redactData('Matched Data: <script> found within ARGS:q: <script>alert(1)'), 'Matched Data: <script> found within ARGS:q: <script>alert(1)');
+  assert.strictEqual(m.redactData('Authorization: Bearer x'), '[masked]');
+  assert.strictEqual(m.ruleTarget('Matched Data: <script> found within ARGS:q: x'), 'ARGS:q');
+});
+
+test('false-positive groups fold events and know what is already excluded', () => {
+  const ev = (ip, path, id, target, at = '2026-12-14T10:00:00Z', anomaly = false) => ({ agentId: 'a', at, ip, host: 'media.example.com', method: 'GET', path, anomaly,
+    rules: [{ id, msg: 'm', data: `Matched Data: x found within ${target}: x` }, { id: '949110', msg: 'score', data: '' }] });
+  const events = [
+    ...[...Array(6)].map((_, i) => ev(`10.0.0.${i}`, '/Items', '942100', 'ARGS:searchTerm')),
+    ev('203.0.113.9', '/admin', '941100', 'ARGS:x', '2026-12-14T11:00:00Z', true),
+    ev('10.0.0.1', '/Users', '920350', 'REQUEST_HEADERS:Host'),
+  ];
+  const excl = ['SecRule REQUEST_FILENAME "@beginsWith /Users" "id:10000,phase:1,pass,nolog,ctl:ruleRemoveTargetById=920350;REQUEST_HEADERS:Host"'];
+  const g = m.falsePositiveGroups(events, { excludedTexts: () => excl });
+  assert.strictEqual(g.length, 3);                                   // 949110 never forms a group
+  assert.deepStrictEqual([g[0].ruleId, g[0].count, g[0].ips, g[0].lan, g[0].hint, g[0].target], ['942100', 6, 6, 6, 'likely-fp', 'ARGS:searchTerm']);
+  const probe = g.find(x => x.ruleId === '941100');
+  assert.deepStrictEqual([probe.hint, probe.wouldBlock], ['investigate', 1]);
+  assert.strictEqual(g.find(x => x.ruleId === '920350').covered, 'target');
+  assert.strictEqual(m.falsePositiveGroups(events, { since: Date.parse('2026-12-14T10:30:00Z') }).length, 1);
+});
+
+test('ready to block: watching, review, ready', () => {
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  const site = { on: true, names: ['media.example.com'] };
+  const e = (at, anomaly) => ({ at, host: 'media.example.com', anomaly });
+  assert.strictEqual(m.readiness(site, [], { effective: 'block' }).state, 'blocking');
+  assert.strictEqual(m.readiness({ on: false, names: [] }, [], { effective: 'off' }).state, 'off');
+  assert.strictEqual(m.readiness(site, [], { lastChange: '2026-12-12T12:00:00Z', now, effective: 'detect' }).state, 'watching');
+  const rv = m.readiness(site, [e('2026-12-01T00:00:00Z', true), e('2026-12-13T00:00:00Z', true)], { lastChange: '2026-12-05T00:00:00Z', now, effective: 'detect' });
+  assert.deepStrictEqual([rv.state, rv.wouldBlock], ['review', 1]);   // the one before the last change doesn't count
+  const ok = m.readiness(site, [e('2026-12-01T00:00:00Z', true), e('2026-12-10T00:00:00Z', false)], { lastChange: '2026-12-05T00:00:00Z', now, effective: 'detect' });
+  assert.deepStrictEqual([ok.state, ok.hits, ok.wouldBlock], ['ready', 1, 0]);
+  assert.strictEqual(m.readiness(site, [], { now, effective: 'detect' }).state, 'watching');
+  // the manager only collected for the last 2 days: not enough watched yet, whatever the change date
+  const late = m.readiness(site, [], { lastChange: '2026-12-01T00:00:00Z', collectedSince: '2026-12-12T12:00:00Z', now, effective: 'detect' });
+  assert.deepStrictEqual([late.state, late.days, late.partial], ['watching', 2, true]);
+});
+
+test('forwarder masks exactly like the manager', () => {
+  const samples = ['Matched Data: a found within REQUEST_COOKIES:sid: a', 'Matched Data: a found within ARGS:password: a', 'Matched Data: <x> found within ARGS:q: <x>',
+    'Matched Data: a found within REQUEST_HEADERS:X-Emby-Token: a', 'Matched Data: a found within REQUEST_HEADERS:User-Agent: sqlmap', 'cookie: x=1', 'plain message', ''];
+  const py = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("w", sys.argv[1]); w = importlib.util.module_from_spec(spec); spec.loader.exec_module(w)
+print(json.dumps([w.redact(s) for s in json.loads(sys.argv[2])]))`;
+  const out = JSON.parse(require('child_process').execFileSync('python3', ['-c', py, path.join(__dirname, '..', 'helper', 'nm-waf.py'), JSON.stringify(samples)],
+    { env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } }).toString());
+  assert.deepStrictEqual(out, samples.map(m.redactData));
+});

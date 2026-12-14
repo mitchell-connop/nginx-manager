@@ -62,6 +62,7 @@ const health = require('./lib/health');
 const modsec = require('./lib/modsec');
 const { Alerts } = require('./lib/alerts');
 const defaultServer = require('./lib/defaultserver');
+const realip = require('./lib/realip');
 const { ExternalAuth } = require('./lib/extauth');
 const fs = require('fs');
 const dgram = require('dgram');
@@ -154,6 +155,7 @@ mp.configApply = async (agentId, opts = {}) => {
   if (!opts.files) {
     try { await refreshHelperConfig(agentId); } catch (err) { console.warn('[nginx-manager] helper config:', err.message); }
     try { refreshDefaultServer(agentId); } catch (err) { console.warn('[nginx-manager] default server:', err.message); }
+    try { refreshWafFiles(agentId); } catch (err) { console.warn('[nginx-manager] waf files:', err.message); }
   }
   const result = await rawConfigApply(agentId, opts);
   const agent = store.findAgent(agentId);
@@ -1413,7 +1415,8 @@ logReceiver.on('health', agentId => {     // live refresh of the Health tab, at 
 // ---------------------------------------------------------------------------
 const MODSEC_INSTALLER = fs.readFileSync(path.join(__dirname, 'helper', 'nm-modsecurity.sh'), 'utf8');
 const WAF_FORWARDER = fs.readFileSync(path.join(__dirname, 'helper', 'nm-waf.py'), 'utf8');
-const wafEvents = new modsec.WafEvents(2000, path.join(store.DATA_DIR, 'waf-events.json'));
+// a tuning period runs for a week or more: keep enough events to judge "ready to block?"
+const wafEvents = new modsec.WafEvents(10000, path.join(store.DATA_DIR, 'waf-events.json'));
 setInterval(() => { try { wafEvents.save(); } catch (e) { console.warn('[nginx-manager] waf events save:', e.message); } }, 60e3).unref();
 const wafLastReport = new Map();     // agentId -> ISO time of the forwarder's last packet
 const wafHealth = new Map();         // agentId -> normalised heartbeat (module/nginx/CRS versions, last error)
@@ -1501,6 +1504,37 @@ function stagePinned(agentId, name, text, perm = '0644') {
 
 function wafChanged(agent) { io.emit('files', { agentId: agent.id }); io.emit('agents'); }
 
+// nginx-manager's own WAF files as this version generates them (an upgrade can change them: e.g. no request
+// headers in the audit log). Returns the ones that differ from what is deployed/staged.
+function wafOutdated(agent) {
+  const dir = nginxDir(agent);
+  const p = modsec.paths(dir);
+  const st = store.readState(agent.id);
+  const desired = store.desiredFiles(st);
+  if (!desired[p.main] || !desired[p.http]) return [];
+  const settings = modsec.parseSettings(readFileContent(st, p.main)) || modsec.DEFAULTS;
+  return [[p.http, modsec.httpConf(dir)], [p.main, modsec.mainRules(dir, settings)]]
+    .filter(([n, t]) => readFileContent(st, n) !== t).map(([path, text]) => ({ path, text }));
+}
+function refreshWafFiles(agentId) {
+  const agent = store.findAgent(agentId);
+  if (!agent) return 0;
+  const out = wafOutdated(agent);
+  for (const f of out) stagePinned(agentId, f.path, f.text);
+  return out.length;
+}
+
+// When the WAF rules that apply to a site last went live (from history): main/global files or the site's own
+function wafLastChange(agent, siteRulesPath) {
+  const p = modsec.paths(nginxDir(agent));
+  const watch = new Set([p.http, p.main, p.before, p.after, siteRulesPath]);
+  const list = history.list(agent.id);
+  for (let i = list.length - 1; i >= 0; i--) {
+    if ((list[i].changes || []).some(c => watch.has(c.name))) return list[i].at;
+  }
+  return null;
+}
+
 app.get('/api/agents/:id/waf', requireAuth, async (req, res) => {
   const agent = requireAgent(req, res); if (!agent) return;
   const st = store.readState(agent.id);
@@ -1510,16 +1544,30 @@ app.get('/api/agents/:id/waf', requireAuth, async (req, res) => {
   const sites = wafSites(agent);
   const pending = Object.keys(st.draft).some(n => n === p.http || n.startsWith(p.dir + '/') || sites.some(x => x.confPath === n));
   const names = new Set(sites.flatMap(x => x.serverName.split(/\s+/)));
+  const settings = modsec.parseSettings(readFileContent(st, p.main)) || modsec.DEFAULTS;
+  const mine = wafEvents.list.filter(e => e.agentId === agent.id);
+  const text = n => { const t = readFileContent(st, n); return typeof t === 'string' ? t : ''; };
+  const siteOf = host => sites.find(x => x.serverName.split(/\s+/).includes(host));
+  // exclusions that apply to a host: the global files + the site's own (as deployed — what produced the events)
+  const excludedTexts = host => { const x = siteOf(host); return [text(p.before), text(p.after), ...(x && x.rulesFile ? [text(x.rulesFile)] : [])]; };
+  const days = Math.min(Math.max(parseInt(req.query.days, 10) || 14, 1), 90);
   res.json({
     installed: wafInstalled(agent), modules: agent.nginxModules || [], enabled, pending,
-    settings: modsec.parseSettings(readFileContent(st, p.main)) || modsec.DEFAULTS,
+    settings, outdated: wafOutdated(agent).map(f => f.path),
     crsVersion: modsec.CRS_VERSION, files: p,
+    groups: modsec.falsePositiveGroups(mine, { since: Date.now() - days * 86400e3, excludedTexts })
+      .map(g => ({ ...g, site: (siteOf(g.host) || {}).key || null })),
+    groupDays: days, oldestEvent: mine.length ? mine[0].at : null,
     server: { ...modsec.assessHeartbeat(wafHealth.get(agent.id)), report: wafHealth.get(agent.id) || null },
     forwarder: { configured: !!desired[p.forwarder], lastReport: wafLastReport.get(agent.id) || null, receiver: !!LOG_PORT,
       dropped: wafEvents.dropped.get(agent.id) || 0 },
-    sites: sites.map(x => ({ ...x, events: wafEvents.list.reduce((n, e) => n + (e.agentId === agent.id && x.serverName.split(/\s+/).includes(e.host) ? 1 : 0), 0) })),
+    sites: sites.map(x => {
+      const ns = x.serverName.split(/\s+/);
+      const effective = !enabled || !x.on ? 'off' : x.mode === 'inherit' ? settings.mode : x.mode;
+      return { ...x, effective, events: mine.reduce((n, e) => n + (ns.includes(e.host) ? 1 : 0), 0),
+        ready: modsec.readiness({ on: x.on, names: ns }, mine, { lastChange: wafLastChange(agent, x.rulesFile || x.rulesPath), effective, collectedSince: wafEvents.since }) };
+    }),
     events: wafEvents.recent(agent.id, { limit: 300 }).map(e => ({ ...e, site: names.has(e.host) ? e.host : null })),
-    topRules: wafEvents.topRules(agent.id),
     installScript: req.user.role === 'admin' ? modsec.installScript(MODSEC_INSTALLER, WAF_FORWARDER) : null,
   });
 });
@@ -1569,8 +1617,17 @@ app.put('/api/agents/:id/waf/settings', requireAuth, (req, res) => {
   if (!store.desiredFiles(st)[p.main]) return res.status(409).json({ error: 'The WAF is not enabled on this server' });
   try { stagePinned(agent.id, p.main, modsec.mainRules(dir, { ...(modsec.parseSettings(readFileContent(st, p.main)) || {}), ...(req.body || {}) })); }
   catch (err) { return sendError(res, err); }
+  refreshWafFiles(agent.id);
   wafChanged(agent);
   res.json({ ok: true });
+});
+
+// stage nginx-manager's current versions of its WAF files (also done before every apply)
+app.post('/api/agents/:id/waf/refresh', requireAuth, (req, res) => {
+  const agent = requireAgent(req, res); if (!agent) return;
+  const n = refreshWafFiles(agent.id);
+  if (n) wafChanged(agent);
+  res.json({ ok: true, staged: n });
 });
 
 // one site: { confPath, key, enabled, mode: inherit|detect|block|off }
@@ -1815,6 +1872,56 @@ app.post('/api/cve/refresh', requireAuth, async (req, res) => {
   res.json(cveReport());
 });
 
+
+// ---------------------------------------------------------------------------
+// Client addresses behind a proxy (lib/realip)
+// ---------------------------------------------------------------------------
+function realipPath(agent) { return path.posix.join(confDir(agent), realip.FILE); }
+
+app.get('/api/agents/:id/realip', requireAuth, (req, res) => {
+  const agent = requireAgent(req, res); if (!agent) return;
+  const st = store.readState(agent.id);
+  const own = realipPath(agent);
+  const cur = readFileContent(st, own);
+  res.json({ path: own, settings: realip.parseOwn(cur), fileStatus: typeof cur === 'string' ? fileStatus(st, own) : null,
+    headers: realip.HEADERS, ...realip.scan(agentConfTexts(agent.id), own),
+    sources: realip.sources(logReceiver.entries(agent.id, 'access', 2000)) });
+});
+
+function realipPlan(agent, body) {
+  const own = realipPath(agent);
+  const before = readFileContent(store.readState(agent.id), own);
+  const after = body && body.enabled ? realip.generate(body.settings || {}) : null;
+  const { conflicts } = realip.scan(agentConfTexts(agent.id), own);
+  if (after && conflicts.some(c => /real_ip_header/.test(c.text))) {
+    throw Object.assign(new Error(`real_ip_header is already set in ${conflicts.find(c => /real_ip_header/.test(c.text)).file} — remove it there first`), { status: 409 });
+  }
+  return { path: own, before: typeof before === 'string' ? before : '', after };
+}
+
+app.post('/api/agents/:id/realip/preview', requireAuth, (req, res) => {
+  const agent = requireAgent(req, res); if (!agent) return;
+  try { const p = realipPlan(agent, req.body); res.json({ path: p.path, diff: unifiedDiff(p.before, p.after || '') }); }
+  catch (err) { sendError(res, err); }
+});
+
+app.put('/api/agents/:id/realip', requireAuth, (req, res) => {
+  const agent = requireAgent(req, res); if (!agent) return;
+  try {
+    const p = realipPlan(agent, req.body);
+    if (p.after) store.stageFile(agent.id, p.path, p.after);
+    else if (store.currentFile(store.readState(agent.id), p.path)) store.stageDelete(agent.id, p.path);
+    else { const s2 = store.readState(agent.id); delete s2.draft[p.path]; store.writeState(agent.id, s2); }
+  } catch (err) { return sendError(res, err); }
+  io.emit('files', { agentId: agent.id });
+  io.emit('agents');
+  res.json({ ok: true });
+});
+
+// Cloudflare's current edge ranges (fetched by the manager when asked)
+app.post('/api/realip/cloudflare', requireAuth, async (req, res) => {
+  try { res.json({ ranges: await realip.fetchCloudflare() }); } catch (err) { res.status(err.status || 502).json({ error: err.message }); }
+});
 
 // ---------------------------------------------------------------------------
 // Unknown hosts — managed default_server catch-all (lib/defaultserver)
