@@ -385,7 +385,8 @@ reload_nginx_after_rebuild() {
     for _ in $(seq 1 50); do
       sleep 0.2
       after=$(pgrep -P "$pid" | sort | tr '\n' ' ')
-      [ -n "$after" ] && [ -z "$(comm -12 <(tr ' ' '\n' <<< "$before" | grep .) <(tr ' ' '\n' <<< "$after" | grep .))" ] && { log "nginx reloaded"; return; }
+      # new workers = the reload took (old ones may keep draining long-lived connections for a while)
+      [ -n "$(comm -13 <(tr ' ' '\n' <<< "$before" | grep . | sort) <(tr ' ' '\n' <<< "$after" | grep . | sort))" ] && { log "nginx reloaded"; return; }
     done
     errlog=$(nginx_opt error-log-path); errlog=${errlog:-/var/log/nginx/error.log}
     warn "nginx did not take the reload — it keeps running with its previous configuration. Last error:"
