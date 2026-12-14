@@ -32,6 +32,7 @@ Built for ConnopNetworking homelab infrastructure; usable anywhere you run open-
 - 🏗️ **Static sites and redirects** — each gets its own generated file; every other server block is listed live
 - 🧭 **Forward proxies** — HTTPS (CONNECT) forward proxies with client allowlists, logins and destination allowlists — **requires nginx 1.31.0+**
 - 📹 **RTSP streams** — relay camera RTSP feeds as TCP proxies in nginx's `stream {}` context, one upstream + server per camera with optional fallback (e.g. an NVR)
+- 🧱 **Web application firewall (optional)** — ModSecurity v3 with the OWASP Core Rule Set, switched on per site with a per-site mode (detect only / block / off). Its config is kept apart from the rest: engine settings, global exclusions before and after CRS, and one exclusion file per site. Flagged requests appear on the WAF tab, and **Exclude…** turns a false positive into the narrowest exclusion (one rule, one parameter, one path). An install script builds the module for Debian/Ubuntu and RHEL-family servers and rebuilds it automatically when nginx is upgraded
 - 🚧 **Unknown hosts** — a managed `default_server` catch-all so a request for a host no site serves (or for the bare IP) never lands on the first site: drop it, return a status, or redirect
 
 **Certificates**
@@ -43,7 +44,7 @@ Built for ConnopNetworking homelab infrastructure; usable anywhere you run open-
 
 - 📡 **Connections** — live request log per server: client, site, request, status and upstream, with allowed / denied / error counts and filters. Query strings are never logged
 - 💓 **Keepalived log & VIP holder** — keepalived's journal per server (MASTER/BACKUP transitions highlighted), and which server holds each group's VIP — reported by the servers themselves, so it works when the manager is on another subnet. Split brain and a stopped keepalived are flagged
-- ❤️ **Backend health checks from the data plane** — a small helper on each nginx server probes every upstream / `proxy_pass` backend (TCP or HTTP) and reads a loopback-only `stub_status`. The manager never needs to reach the backends, so it can sit in a separate control-plane network. Up/down with fall/rise thresholds, 24 h availability, live connections
+- ❤️ **Backend health checks from the data plane** — a small helper on each nginx server probes every upstream / `proxy_pass` backend (TCP or HTTP), listed by name (the site it serves, or your own label) and address, and reads a loopback-only `stub_status`. The manager never needs to reach the backends, so it can sit in a separate control-plane network. Up/down with fall/rise thresholds, 24 h availability, live connections
 - 📈 **Usage dashboard** — requests by result (allowed / 4xx / 5xx / denied), data sent, median and p95 response time, top sites, clients, status codes, upstreams and RTSP streams, over 1 h – 30 days, per server or per group
 - 🛡️ **CVE detection** — matches each server's nginx version against the [nginx.org security advisories](https://nginx.org/en/security_advisories.html) and nginx-agent against [OSV.dev](https://osv.dev). Module-specific advisories are checked against the server's config, so a vulnerable version whose module isn't used is shown as such
 - 🔔 **Alerts** — email (SMTP) and webhooks (generic JSON, Slack/Mattermost, Discord, ntfy, Teams) for VIP failover, server offline, failed applies, certificate problems, new CVEs, backends down/recovered, 5xx and denied-request spikes, and group drift
@@ -60,12 +61,13 @@ Built for ConnopNetworking homelab infrastructure; usable anywhere you run open-
 ```
 Browser ── HTTPS/HTTP :3000 + Socket.IO ──▶ nginx-manager (Node.js)  ── LDAP/RADIUS, SMTP, webhooks, ACME, CVE feeds ──▶
                                               ▲               ▲
-                       gRPC/TLS :8443/tcp ────┘               └──── syslog :5514/udp (request log, keepalived, health)
+                       gRPC/TLS :8443/tcp ────┘               └──── syslog :5514/udp (request log, keepalived, health, WAF)
                                               │               │
                ┌──────────────────────────────┴───────────────┴──────────┐
          nginx server A                                           nginx server B
          nginx + nginx-agent (dials in)                           nginx + nginx-agent
          [nginx-manager-helper]  [keepalived + forwarder]         [helper]  [keepalived + forwarder]
+         [ModSecurity + nginx-manager-waf] (optional)             [ModSecurity + waf] (optional)
 ```
 
 The agents connect **out** to the manager — the manager never logs in to the nginx servers. Each agent:
@@ -74,7 +76,7 @@ The agents connect **out** to the manager — the manager never logs in to the n
 2. reports its nginx instance and uploads the config files nginx references (inside its `allowed_directories`),
 3. on **Apply**, downloads changed files, runs `nginx -t`, reloads, and reports success — or rolls back and reports the error.
 
-Everything else the servers send (request log, keepalived journal and VIP state, health results) is UDP syslog to the manager. Packets are accepted only from enrolled agents' addresses.
+Everything else the servers send (request log, keepalived journal and VIP state, health results, WAF events) is UDP syslog to the manager. Packets are accepted only from enrolled agents' addresses.
 
 ## Installation
 
@@ -161,10 +163,11 @@ Lost the token? **🔑 Agent Setup → New Token** issues a new one (the old one
 |---|---|---|---|
 | Browsers | manager | `PORT` (3000/tcp) | Web UI |
 | nginx servers | manager | `GRPC_PORT` (8443/tcp) | Agent connection — always |
-| nginx servers | manager | `LOG_RECEIVER_PORT` (5514/udp) | Connections log, keepalived log + VIP holder, health checks, usage |
+| nginx servers | manager | `LOG_RECEIVER_PORT` (5514/udp) | Connections log, keepalived log + VIP holder, health checks, usage, WAF events |
 | manager | VIP | the group's VIP port (tcp) | VIP reachability check (optional) |
 | manager | directory | 636/389 tcp, 1812/udp | LDAP / RADIUS sign-in (if used) |
 | manager | internet | 443/tcp | CVE feeds, ACME CAs, DNS APIs, webhooks; SMTP port for email |
+| nginx servers | internet | 443/tcp | WAF install script only: distro packages, nginx.org source, ModSecurity-nginx and CRS releases (GitHub) — and again when nginx is upgraded |
 | nginx server | itself | 127.0.0.1:8099/tcp | Health helper ↔ `stub_status` (loopback only) |
 
 The manager never connects to the nginx servers or their backends, so it can live in a separate management VLAN as long as the servers can reach it on 8443/tcp and 5514/udp.
@@ -268,10 +271,29 @@ Re-run the script if the manager's address changes.
 
 1. **Health tab → Helper install script**: run it as root on each nginx server **before** enabling checks. It installs Python 3 if missing, the helper (`/usr/local/lib/nginx-manager/nm-helper.py`) and `nginx-manager-helper.service` (unprivileged, `DynamicUser`). On SELinux hosts it labels port 8099 as `http_port_t` so nginx may listen there.
 2. **Health tab → Enable & apply** (choose **Whole group** for a pair). This stages a loopback-only `stub_status` on 127.0.0.1:8099 and the helper's target list (`nginx-manager/helper.json`), both delivered by the agent.
-3. Backends are found automatically from `upstream` blocks and fixed `proxy_pass` / `grpc_pass` addresses, and kept in step with every apply. Use **Edit check** on a backend to switch it from a TCP connect check to an **HTTP** check (path, expected status such as `200-399`, Host header, TLS) or to disable it.
+3. Backends are found automatically from `upstream` blocks and fixed `proxy_pass` / `grpc_pass` addresses, and kept in step with every apply. Each is listed by name — the site(s) it serves, or its upstream name — above its address; **Edit check → Display name** sets your own (also used in alerts). Use **Edit check** on a backend to switch it from a TCP connect check to an **HTTP** check (path, expected status such as `200-399`, Host header, TLS) or to disable it.
 4. **⚙ Settings → Health checks** sets interval, timeout, *fall* (failures before down) and *rise* (successes before up) for all servers.
 
 A backend's row also shows how the other group members see it — useful when only one LB can't reach something.
+
+### Web application firewall (ModSecurity)
+
+1. **WAF tab → Install script** (admin): run it as root on each nginx server — on a load-balancer pair, the standby first. It installs:
+   - **libmodsecurity 3** from the distribution (Debian/Ubuntu; EPEL on EL 8/9 — enabled if needed) or, where there is no package (EL 10, Amazon Linux 2023), built from source together with yajl (with Fedora's security patches);
+   - the **ModSecurity-nginx connector** — the distribution's module package when nginx is the distribution's own, otherwise compiled against the installed nginx (`--with-compat`; nginx.org packages are always built this way) and loaded via `modules-enabled/50-nm-modsecurity.conf` (an `include` for that directory is added to `nginx.conf` if missing);
+   - the **OWASP CRS** (pinned version, checksum-verified) in `/usr/local/share/nginx-manager/modsec/crs`;
+   - an **apt `DPkg::Post-Invoke` / dnf post-transaction hook** that rebuilds a compiled module whenever nginx is upgraded and switches the running nginx to it without dropping connections;
+   - `nginx-manager-waf.service`, which forwards a summary of each flagged request (rule ids, host, path without query string, client — never cookies or bodies) to the manager.
+
+   Installing inspects nothing. `nm-modsecurity.sh status | rebuild | uninstall` (in `/usr/local/lib/nginx-manager/`) for later.
+2. **WAF tab → Enable & apply**. This deploys, through the agent:
+   `conf.d/00-nginx-manager-modsecurity.conf` (loads the rules, enables nothing), `nginx-manager/modsec/main.rules` (engine + CRS settings — mode, paranoia level, anomaly thresholds, body limits), `exclusions-before.rules` / `exclusions-after.rules` (yours, all sites) and `forwarder.json`. The default mode is **Detect only**.
+3. **Sites**: switch the WAF on per site — this adds `modsecurity on;` and `modsecurity_rules_file …/sites/<site>.rules;` to the site's server block. The site's file holds its mode (if different from the default) and its own exclusions.
+4. Watch **Recent events** / **Most-hit rules**; for a false positive click **Exclude…** — it writes `SecRuleRemoveById`, `SecRuleUpdateTargetById` or a path-scoped `ctl:` rule into the right file. Then switch the site to **Block**.
+
+Rule files are checked by `nginx -t` on apply, so a mistake rolls the apply back. `Include`, remote rules, `@inspectFile`, `exec` and log/directory directives are refused in user rules. **Disable** removes the WAF from every site and stops loading the rules; the exclusion files stay on the server for next time.
+
+If a hook-driven rebuild fails (e.g. no internet during an nginx upgrade), nginx keeps running but won't start again until `nm-modsecurity.sh rebuild` succeeds — the hook says so loudly in the apt/dnf output and the journal.
 
 ### Alerts
 
@@ -398,7 +420,8 @@ Put the UI behind a reverse proxy (it can be one of your managed nginx servers) 
 - No MFA for local accounts and no API tokens for automation yet.
 - Open-source nginx only (not NGINX Plus' API).
 - Log/health/VIP reports are plain, unauthenticated UDP syslog identified by source IP — keep them on a trusted network and avoid NAT between the servers and the manager.
-- Tested on Debian 13 and Rocky Linux 9 nginx servers; the SELinux step has not been tested on an enforcing host.
+- Tested on Debian 13 and Rocky Linux 9 nginx servers; the WAF installer also on Ubuntu 24.04 and Rocky Linux 10. The SELinux steps have not been tested on an enforcing host.
+- WAF events are kept in memory (the last 2000) and start empty after a manager restart; the full audit log stays on each server (`/var/log/nginx-manager/modsec_audit.log`, rotated daily, 7 kept).
 
 ## Development
 

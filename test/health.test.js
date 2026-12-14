@@ -57,3 +57,20 @@ test('fall/rise thresholds and transitions', () => {
   assert.strictEqual(s.view('a').status.active, 5);
   assert.ok(s.view('a').targets['b:1'].uptime24h > 0.4);
 });
+
+test('backends are named after the sites and upstreams they serve; a label overrides', () => {
+  const t = h.deriveTargets(CONF);
+  const by = k => t.find(x => x.key === k);
+  assert.strictEqual(by('192.0.2.7:8096').name, 'media.example.com');
+  assert.deepStrictEqual(by('192.0.2.7:8096').upstreams, ['jellyfin_backend']);
+  assert.strictEqual(by('192.0.2.43:8123').name, 'home.example.com');
+  assert.strictEqual(by('192.0.2.20:554').name, 'stream :8554');
+  // an upstream only reached through a variable keeps its upstream name
+  const only = h.deriveTargets({ 'a.conf': 'upstream api_pool { server 192.0.2.9:80; }\nserver { server_name x.example.com; location / { proxy_pass http://$up; } }' });
+  assert.strictEqual(only[0].name, 'api_pool');
+  const settings = { targets: { '192.0.2.7:8096': h.validateTargetSettings({ label: '  Jellyfin  ' }) } };
+  assert.strictEqual(h.displayName(by('192.0.2.7:8096'), settings), 'Jellyfin');
+  assert.strictEqual(h.displayName(by('192.0.2.43:8123'), settings), 'home.example.com');
+  assert.throws(() => h.validateTargetSettings({ label: '<script>' }), /label/);
+  assert.deepStrictEqual(h.validateTargetSettings({ label: '' }), {});
+});

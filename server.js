@@ -59,6 +59,7 @@ const { AuditLog } = require('./lib/audit');
 const { History, changesBetween } = require('./lib/history');
 const groupsync = require('./lib/groupsync');
 const health = require('./lib/health');
+const modsec = require('./lib/modsec');
 const { Alerts } = require('./lib/alerts');
 const defaultServer = require('./lib/defaultserver');
 const { ExternalAuth } = require('./lib/extauth');
@@ -1308,7 +1309,7 @@ app.get('/api/agents/:id/health', requireAuth, async (req, res) => {
     helperVersion: health.HELPER_VERSION,
     report: view.report, status: view.status,
     defaults: healthSettings.defaults,
-    targets: targets.map(t => ({ ...t, settings: healthSettings.targets[t.key] || {}, state: view.targets[t.key] || null,
+    targets: targets.map(t => ({ ...t, displayName: health.displayName(t, healthSettings), settings: healthSettings.targets[t.key] || {}, state: view.targets[t.key] || null,
       peers: peers.map(p => ({ id: p.id, name: p.name, state: p.targets[t.key] || null })) })),
     installScript: req.user.role === 'admin' ? health.helperInstallScript(HELPER_SOURCE) : null,
     files: paths,
@@ -1370,23 +1371,33 @@ app.put('/api/health/targets', requireAuth, async (req, res) => {
   try {
     const v = health.validateTargetSettings(req.body.settings || {});
     healthSettings.targets[key] = v;
-    if (!Object.keys(v).length || (v.type === 'tcp' && !v.disabled)) delete healthSettings.targets[key];
+    // plain TCP with no label = the default: don't store it
+    if (!Object.keys(v).length || (v.type === 'tcp' && !v.disabled && !v.label)) delete healthSettings.targets[key];
   } catch (err) { return sendError(res, err); }
   saveHealthSettings();
   res.json({ ok: true, staged: await restageHelpers() });
 });
 
-healthState.on('transition', ({ agentId, key, from, to, error }) => {
+// "jellyfin.example.com (192.0.2.7:8096)" — the backend as people know it, plus its address
+function backendLabel(agentId, key) {
+  const t = health.deriveTargets(agentConfTexts(agentId)).find(x => x.key === key);
+  const name = t ? health.displayName(t, healthSettings) : (healthSettings.targets[key] || {}).label || '';
+  return name ? `${name} (${key})` : key;
+}
+
+healthState.on('transition', ({ agentId, key: addr, from, to, error }) => {
   io.emit('health', { agentId });
   const agent = store.findAgent(agentId);
   if (!agent) return;
+  let key = addr;
+  try { key = backendLabel(agentId, addr); } catch { /* config unreadable: the address alone will do */ }
   if (to === 'down') {
     mp.log(agentId, `💔 Backend ${key} is DOWN (${error || 'failed'}) — seen from ${agent.name}`);
-    alerts.notify({ event: 'backend_down', key: `backend:${agentId}:${key}`, server: agent.name, group: agent.group || null,
+    alerts.notify({ event: 'backend_down', key: `backend:${agentId}:${addr}`, server: agent.name, group: agent.group || null,
       title: `Backend ${key} is down (from ${agent.name})`, message: `${agent.name} can't reach ${key}: ${error || 'check failed'}.` }).catch(() => {});
   } else if (to === 'up' && from === 'down') {
     mp.log(agentId, `💚 Backend ${key} is back up`);
-    alerts.notify({ event: 'backend_down', key: `backend:${agentId}:${key}`, recovery: true, server: agent.name, group: agent.group || null,
+    alerts.notify({ event: 'backend_down', key: `backend:${agentId}:${addr}`, recovery: true, server: agent.name, group: agent.group || null,
       title: `Backend ${key} recovered (from ${agent.name})`, message: `${agent.name} can reach ${key} again.` }).catch(() => {});
   }
 });
@@ -1394,6 +1405,223 @@ let healthEmitTimer = null;
 logReceiver.on('health', agentId => {     // live refresh of the Health tab, at most every 5 s
   if (healthEmitTimer) return;
   healthEmitTimer = setTimeout(() => { healthEmitTimer = null; io.emit('health', { agentId }); }, 5000);
+});
+
+// ---------------------------------------------------------------------------
+// WAF: ModSecurity v3 + OWASP CRS (lib/modsec; helper/nm-modsecurity.sh installs it on a server)
+// ---------------------------------------------------------------------------
+const MODSEC_INSTALLER = fs.readFileSync(path.join(__dirname, 'helper', 'nm-modsecurity.sh'), 'utf8');
+const WAF_FORWARDER = fs.readFileSync(path.join(__dirname, 'helper', 'nm-waf.py'), 'utf8');
+const wafEvents = new modsec.WafEvents(2000);
+const wafLastReport = new Map();     // agentId -> ISO time of the forwarder's last packet
+let wafEmitTimer = null;
+logReceiver.on('waf', (agentId, msg) => {
+  wafLastReport.set(agentId, new Date().toISOString());
+  if (msg && msg.dropped) { wafEvents.noteDropped(agentId, msg.dropped); return; }
+  const ev = modsec.normaliseEvent(agentId, msg);
+  if (!ev) return;
+  wafEvents.add(ev);
+  if (!wafEmitTimer) wafEmitTimer = setTimeout(() => { wafEmitTimer = null; io.emit('waf', { agentId }); }, 3000);
+});
+
+// sites the WAF can be switched on for: server blocks in hand-written / Builder reverse-proxy files
+function wafSites(agent) {
+  const { st, files } = parsedConfFiles(agent.id);
+  const dir = nginxDir(agent);
+  const managedPaths = new Set(builderSites(agent.id).map(s => s.confPath || siteConfPath(agent, s)));
+  const out = [];
+  for (const f of files) {
+    if (/\/00-nginx-manager-[^/]*\.conf$/.test(f.path)) continue;
+    const text = readFileContent(st, f.path);
+    let sites; try { sites = proxyfile.findSites(text); } catch { continue; }
+    for (const x of sites) {
+      if (!x._main || x.type === 'redirect') continue;
+      const w = modsec.siteState(x._main);
+      const rulesPath = modsec.siteFile(dir, x.key);
+      const rules = readFileContent(st, rulesPath);
+      const parsed = typeof rules === 'string' ? modsec.parseSiteRules(rules) : null;
+      out.push({
+        key: x.key, label: x.label, serverName: x.serverName, confPath: f.path, type: x.type,
+        builderManaged: managedPaths.has(f.path),
+        on: w.on, rulesFile: w.rulesFile, ownRules: w.rulesFile === rulesPath, rulesPath,
+        mode: parsed ? parsed.mode : 'inherit', exclusions: parsed ? modsec.ruleCount(parsed.exclusions) : 0,
+      });
+    }
+  }
+  return out;
+}
+
+function wafInstalled(agent) {
+  if ((agent.nginxModules || []).some(m => /modsecurity/i.test(m))) return true;
+  // the agent reports the files nginx includes: a load_module line counts too
+  const st = store.readState(agent.id);
+  return Object.keys(store.currentFiles(st)).some(n => n.endsWith('.conf') && /^\s*load_module\s+\S*modsecurity/m.test(readFileContent(st, n) || ''));
+}
+
+function wafRulesTexts(agent) {
+  const st = store.readState(agent.id);
+  const p = modsec.paths(nginxDir(agent));
+  return Object.keys(store.desiredFiles(st)).filter(n => n.startsWith(p.dir + '/') && n.endsWith('.rules')).map(n => readFileContent(st, n) || '');
+}
+
+function stagePinned(agentId, name, text, perm = '0644') {
+  const st = store.readState(agentId);
+  if (readFileContent(st, name) !== text || !store.desiredFiles(st)[name]) store.stageFile(agentId, name, text, perm, { pin: true });
+}
+
+function wafChanged(agent) { io.emit('files', { agentId: agent.id }); io.emit('agents'); }
+
+app.get('/api/agents/:id/waf', requireAuth, async (req, res) => {
+  const agent = requireAgent(req, res); if (!agent) return;
+  const st = store.readState(agent.id);
+  const p = modsec.paths(nginxDir(agent));
+  const desired = store.desiredFiles(st);
+  const enabled = !!desired[p.main] && !!desired[p.http];
+  const sites = wafSites(agent);
+  const pending = Object.keys(st.draft).some(n => n === p.http || n.startsWith(p.dir + '/') || sites.some(x => x.confPath === n));
+  const names = new Set(sites.flatMap(x => x.serverName.split(/\s+/)));
+  res.json({
+    installed: wafInstalled(agent), modules: agent.nginxModules || [], enabled, pending,
+    settings: modsec.parseSettings(readFileContent(st, p.main)) || modsec.DEFAULTS,
+    crsVersion: modsec.CRS_VERSION, files: p,
+    forwarder: { configured: !!desired[p.forwarder], lastReport: wafLastReport.get(agent.id) || null, receiver: !!LOG_PORT,
+      dropped: wafEvents.dropped.get(agent.id) || 0 },
+    sites: sites.map(x => ({ ...x, events: wafEvents.list.reduce((n, e) => n + (e.agentId === agent.id && x.serverName.split(/\s+/).includes(e.host) ? 1 : 0), 0) })),
+    events: wafEvents.recent(agent.id, { limit: 300 }).map(e => ({ ...e, site: names.has(e.host) ? e.host : null })),
+    topRules: wafEvents.topRules(agent.id),
+    installScript: req.user.role === 'admin' ? modsec.installScript(MODSEC_INSTALLER, WAF_FORWARDER) : null,
+  });
+});
+
+// turn the WAF config on/off for a server (the module itself is installed by the script)
+app.post('/api/agents/:id/waf', requireAuth, async (req, res) => {
+  const agent = requireAgent(req, res); if (!agent) return;
+  const dir = nginxDir(agent);
+  const p = modsec.paths(dir);
+  const st = store.readState(agent.id);
+  try {
+    if (req.body && req.body.enabled) {
+      if (!wafInstalled(agent) && !req.body.force) {
+        throw Object.assign(new Error(`ModSecurity isn't installed on ${agent.name} — run the install script there first (nginx -t would fail without the module)`), { status: 409, code: 'not_installed' });
+      }
+      const settings = modsec.validateSettings({ ...(modsec.parseSettings(readFileContent(st, p.main)) || {}), ...(req.body.settings || {}) });
+      stagePinned(agent.id, p.main, modsec.mainRules(dir, settings));
+      for (const k of ['before', 'after']) {
+        const cur = readFileContent(st, p[k]);
+        stagePinned(agent.id, p[k], modsec.exclusionsRules(k, typeof cur === 'string' ? modsec.userPart(cur, modsec.USER_MARKER) : ''));
+      }
+      const receiver = LOG_PORT ? await receiverAddressFor(agent) : null;
+      if (receiver) stagePinned(agent.id, p.forwarder, modsec.forwarderJson(receiver, LOG_PORT));
+      if (readFileContent(st, p.http) !== modsec.httpConf(dir)) store.stageFile(agent.id, p.http, modsec.httpConf(dir));
+    } else {
+      // every site off first (their exclusion files stay on the server, inert, for when it's turned back on)
+      for (const x of wafSites(agent).filter(x => x.on || x.rulesFile)) {
+        const cur = readFileContent(store.readState(agent.id), x.confPath);
+        store.stageFile(agent.id, x.confPath, modsec.setSiteWaf(cur, x.key, false));
+      }
+      for (const n of [p.http, p.main, p.forwarder]) {
+        const s2 = store.readState(agent.id);
+        if (store.currentFile(s2, n)) store.stageDelete(agent.id, n);
+        else if (s2.draft[n]) { delete s2.draft[n]; store.writeState(agent.id, s2); }
+      }
+    }
+  } catch (err) { return sendError(res, err); }
+  wafChanged(agent);
+  res.json({ ok: true });
+});
+
+app.put('/api/agents/:id/waf/settings', requireAuth, (req, res) => {
+  const agent = requireAgent(req, res); if (!agent) return;
+  const dir = nginxDir(agent);
+  const p = modsec.paths(dir);
+  const st = store.readState(agent.id);
+  if (!store.desiredFiles(st)[p.main]) return res.status(409).json({ error: 'The WAF is not enabled on this server' });
+  try { stagePinned(agent.id, p.main, modsec.mainRules(dir, { ...(modsec.parseSettings(readFileContent(st, p.main)) || {}), ...(req.body || {}) })); }
+  catch (err) { return sendError(res, err); }
+  wafChanged(agent);
+  res.json({ ok: true });
+});
+
+// one site: { confPath, key, enabled, mode: inherit|detect|block|off }
+app.put('/api/agents/:id/waf/sites', requireAuth, (req, res) => {
+  const agent = requireAgent(req, res); if (!agent) return;
+  const dir = nginxDir(agent);
+  const b = req.body || {};
+  const site = wafSites(agent).find(x => x.confPath === b.confPath && x.key === b.key);
+  if (!site) return res.status(404).json({ error: 'Site not found' });
+  if (site.builderManaged) return res.status(409).json({ error: 'This site is generated by the legacy Visual Builder, which would overwrite the WAF lines — convert it to a reverse proxy first' });
+  const mode = b.mode === undefined ? site.mode : b.mode;
+  if (mode !== 'inherit' && !modsec.MODES[mode]) return res.status(400).json({ error: 'mode must be inherit, detect, block or off' });
+  const st = store.readState(agent.id);
+  if (b.enabled && !store.desiredFiles(st)[modsec.paths(dir).main]) return res.status(409).json({ error: 'Enable the WAF for this server first' });
+  try {
+    const cur = readFileContent(st, site.rulesPath);
+    stagePinned(agent.id, site.rulesPath, modsec.siteRules(site.serverName.split(/\s+/)[0] || site.key, mode, typeof cur === 'string' ? modsec.parseSiteRules(cur).exclusions : ''));
+    const want = b.enabled === undefined ? site.on : !!b.enabled;
+    if (want !== site.on || (want && !site.ownRules)) {
+      const text = readFileContent(store.readState(agent.id), site.confPath);
+      store.stageFile(agent.id, site.confPath, modsec.setSiteWaf(text, site.key, want, site.rulesPath));
+    }
+  } catch (err) { return sendError(res, err); }
+  wafChanged(agent);
+  res.json({ ok: true });
+});
+
+// rule files: which = before | after | site:<siteKey>
+function wafRulesTarget(agent, which) {
+  const dir = nginxDir(agent);
+  const p = modsec.paths(dir);
+  if (which === 'before' || which === 'after') return { path: p[which], marker: modsec.USER_MARKER, render: t => modsec.exclusionsRules(which, t) };
+  const m = /^site:(.+)$/.exec(String(which || ''));
+  if (!m) throw Object.assign(new Error('which: before, after or site:<site>'), { status: 400 });
+  const site = wafSites(agent).find(x => x.key === m[1]);
+  if (!site) throw Object.assign(new Error('Site not found'), { status: 404 });
+  return { path: site.rulesPath, site, render: t => {
+    const cur = readFileContent(store.readState(agent.id), site.rulesPath);
+    return modsec.siteRules(site.serverName.split(/\s+/)[0] || site.key, typeof cur === 'string' ? modsec.parseSiteRules(cur).mode : 'inherit', t);
+  } };
+}
+
+function wafUserText(agent, target) {
+  const cur = readFileContent(store.readState(agent.id), target.path);
+  if (typeof cur !== 'string') return '';
+  return target.site ? modsec.parseSiteRules(cur).exclusions : modsec.userPart(cur, modsec.USER_MARKER);
+}
+
+app.get('/api/agents/:id/waf/rules', requireAuth, (req, res) => {
+  const agent = requireAgent(req, res); if (!agent) return;
+  try {
+    const t = wafRulesTarget(agent, req.query.which);
+    res.json({ path: t.path, text: wafUserText(agent, t), full: readFileContent(store.readState(agent.id), t.path) || '' });
+  } catch (err) { sendError(res, err); }
+});
+
+app.put('/api/agents/:id/waf/rules', requireAuth, (req, res) => {
+  const agent = requireAgent(req, res); if (!agent) return;
+  try {
+    const t = wafRulesTarget(agent, req.query.which);
+    if (!store.desiredFiles(store.readState(agent.id))[modsec.paths(nginxDir(agent)).main]) throw Object.assign(new Error('Enable the WAF for this server first'), { status: 409 });
+    stagePinned(agent.id, t.path, t.render(modsec.validateUserRules((req.body || {}).text)));
+  } catch (err) { return sendError(res, err); }
+  wafChanged(agent);
+  res.json({ ok: true });
+});
+
+// "Exclude" from an event: { site?: siteKey, scope: site|global, ruleId, path?, target?, comment? }
+app.post('/api/agents/:id/waf/exclusions', requireAuth, (req, res) => {
+  const agent = requireAgent(req, res); if (!agent) return;
+  const b = req.body || {};
+  try {
+    if (!store.desiredFiles(store.readState(agent.id))[modsec.paths(nginxDir(agent)).main]) throw Object.assign(new Error('Enable the WAF for this server first'), { status: 409 });
+    const scope = b.scope === 'global' ? 'global' : 'site';
+    const built = modsec.buildExclusion(b, { scope, id: modsec.nextRuleId(wafRulesTexts(agent)) });
+    const which = scope === 'site' ? `site:${b.site}` : built.file;
+    const t = wafRulesTarget(agent, which);
+    const text = modsec.appendRule(wafUserText(agent, t), built.text);
+    stagePinned(agent.id, t.path, t.render(modsec.validateUserRules(text)));
+    wafChanged(agent);
+    res.json({ ok: true, path: t.path, snippet: built.text });
+  } catch (err) { sendError(res, err); }
 });
 
 // ---------------------------------------------------------------------------

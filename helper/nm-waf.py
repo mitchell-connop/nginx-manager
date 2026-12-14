@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""nginx-manager WAF event forwarder.
+
+Runs on each nginx server (systemd unit nginx-manager-waf). Follows the ModSecurity audit log
+(JSON, one transaction per line) and sends a compact summary of every flagged request to
+nginx-manager over UDP syslog (tag nginx_waf) — rule ids, messages, host, path, client — so
+exclusions can be tuned from the WAF tab. Request bodies, cookies and other headers are never sent.
+
+Where to report and which audit log to follow come from forwarder.json, written by nginx-manager
+through NGINX Agent; without it the forwarder idles. Python 3 standard library only.
+"""
+
+import json
+import os
+import socket
+import sys
+import time
+
+VERSION = "1.0"
+CONFIG = sys.argv[1] if len(sys.argv) > 1 else "/etc/nginx/nginx-manager/modsec/forwarder.json"
+HOSTNAME = socket.gethostname().split(".")[0] or "nginx"
+MAX_PER_SEC = 20           # flood guard: an attack burst is summarised, not relayed line by line
+MAX_RULES = 12
+MAX_LINE = 1 << 20         # skip absurdly long audit records
+
+
+def load():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            cfg = json.load(f)
+        return cfg if cfg.get("report") else None
+    except (OSError, ValueError):
+        return None
+
+
+def clip(v, n):
+    v = "" if v is None else str(v)
+    return v if len(v) <= n else v[: n - 1] + "…"
+
+
+def header(headers, name):
+    for k, v in (headers or {}).items():
+        if k.lower() == name:
+            return v
+    return ""
+
+
+def summarise(rec):
+    t = rec.get("transaction") or {}
+    req = t.get("request") or {}
+    res = t.get("response") or {}
+    rules = []
+    for m in t.get("messages") or []:
+        d = m.get("details") or {}
+        rid = str(d.get("ruleId") or "")
+        if not rid:
+            continue
+        rules.append({
+            "id": rid,
+            "msg": clip(m.get("message"), 200),
+            "data": clip(d.get("data"), 200),
+            "sev": str(d.get("severity") or ""),
+            "tags": [x for x in (d.get("tags") or []) if isinstance(x, str) and x.startswith(("attack-", "paranoia-level/"))][:4],
+        })
+        if len(rules) >= MAX_RULES:
+            break
+    if not rules:
+        return None
+    uri = str(req.get("uri") or "")
+    return {
+        "waf": VERSION,
+        "id": clip(t.get("unique_id"), 64),
+        "ts": clip(t.get("time_stamp"), 40),
+        "ip": clip(t.get("client_ip"), 64),
+        "host": clip(header(req.get("headers"), "host"), 200),
+        "method": clip(req.get("method"), 16),
+        "path": clip(uri.split("?", 1)[0], 300),
+        "status": res.get("http_code") or 0,
+        "rules": rules,
+    }
+
+
+def send(sock, addr, payload):
+    stamp = time.strftime("%b %d %H:%M:%S")
+    msg = "<132>%s %s %s: %s" % (stamp, HOSTNAME, "nginx_waf", json.dumps(payload, separators=(",", ":")))
+    try:
+        sock.sendto(msg.encode("utf-8")[:8000], addr)
+    except OSError:
+        pass
+
+
+class Follower:
+    """tail -F: survives copytruncate and rename-style rotation."""
+
+    def __init__(self, path):
+        self.path, self.f, self.ino, self.buf = path, None, None, b""
+
+    def _open(self, at_end):
+        try:
+            self.f = open(self.path, "rb")
+        except OSError:
+            self.f = None
+            return
+        self.ino = os.fstat(self.f.fileno()).st_ino
+        if at_end:
+            self.f.seek(0, os.SEEK_END)
+
+    def lines(self):
+        if self.f is None:
+            self._open(at_end=self.ino is None)   # first open: start at the end; after rotation: from the top
+            if self.f is None:
+                return []
+        try:
+            st = os.stat(self.path)
+            if st.st_ino != self.ino:               # renamed away: drain, then reopen the new file
+                rest = self.f.read()
+                self.f.close()
+                self._open(at_end=False)
+                chunk = rest + (self.f.read() if self.f else b"")
+            else:
+                if st.st_size < self.f.tell():      # truncated (copytruncate)
+                    self.f.seek(0)
+                    self.buf = b""
+                chunk = self.f.read()
+        except OSError:
+            self.f = None
+            return []
+        if not chunk:
+            return []
+        data = self.buf + chunk
+        parts = data.split(b"\n")
+        self.buf = parts.pop()
+        if len(self.buf) > MAX_LINE:
+            self.buf = b""
+        return parts
+
+
+def main():
+    sock, follower, path = None, None, None
+    window, sent, dropped = int(time.time()), 0, 0
+    while True:
+        cfg = load()
+        if not cfg:
+            time.sleep(15)
+            continue
+        want = cfg.get("auditLog") or "/var/log/nginx-manager/modsec_audit.log"
+        if want != path:
+            path, follower = want, Follower(want)
+        host, port = cfg["report"]["host"], int(cfg["report"]["port"])
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        if sock is None or sock.family != family:
+            sock = socket.socket(family, socket.SOCK_DGRAM)
+        for raw in follower.lines():
+            if not raw.strip() or len(raw) > MAX_LINE:
+                continue
+            try:
+                ev = summarise(json.loads(raw))
+            except (ValueError, AttributeError, TypeError):
+                continue
+            if not ev:
+                continue
+            now = int(time.time())
+            if now != window:
+                if dropped:
+                    send(sock, (host, port), {"waf": VERSION, "dropped": dropped})
+                window, sent, dropped = now, 0, 0
+            if sent >= MAX_PER_SEC:
+                dropped += 1
+                continue
+            sent += 1
+            send(sock, (host, port), ev)
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    if os.environ.get("NM_WAF_ONCE"):        # debugging: summarise a file and print, send nothing
+        with open(sys.argv[1], encoding="utf-8") as f:
+            for line in f:
+                try:
+                    print(json.dumps(summarise(json.loads(line))))
+                except ValueError:
+                    pass
+    else:
+        main()

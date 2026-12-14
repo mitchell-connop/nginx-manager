@@ -459,6 +459,7 @@
           <button class="tab-btn"         data-tab="configs">📄 Raw Configs</button>
           <button class="tab-btn"         data-tab="terminal">🖥️ Log</button>
           <button class="tab-btn"         data-tab="health">❤️ Health</button>
+          <button class="tab-btn"         data-tab="waf">🧱 WAF</button>
           <button class="tab-btn"         data-tab="history">🕘 History</button>
           <button class="tab-btn"         data-tab="usage">📈 Usage</button>
           <button class="tab-btn"         data-tab="cve">🛡️ CVEs <span id="cve-tab-badge"></span></button>
@@ -592,6 +593,12 @@
           <div class="uv-card"><h4>Backends</h4>
             <div class="sub">Probed from the nginx servers themselves (not from this manager), every <span id="hl-interval">10</span> s. Taken from the upstreams and <code>proxy_pass</code> addresses in the config.</div>
             <div id="hl-targets" style="overflow-x:auto"></div></div>
+        </div>
+
+        <!-- ── WAF TAB ── -->
+        <div class="tab-content" id="tab-waf">
+          <div class="rl-setup" id="waf-setup"></div>
+          <div id="waf-body"></div>
         </div>
 
         <!-- ── HISTORY TAB ── -->
@@ -1221,6 +1228,8 @@
 <div class="modal-backdrop" id="hc-modal">
   <div class="modal">
     <h3>❤️ Check for <span class="mono" id="hc-key"></span></h3>
+    <div class="form-group"><label>Display name</label><input type="text" id="hc-label" maxlength="60" />
+      <div class="form-hint">Shown next to the address on the Health tab and in alerts. Leave empty to use the site or upstream name from the config.</div></div>
     <div class="form-group"><label>Check</label>
       <select id="hc-type" onchange="hcUi()"><option value="tcp">TCP connect</option><option value="http">HTTP request</option></select></div>
     <div id="hc-http">
@@ -1259,6 +1268,62 @@
     <div class="modal-actions">
       <button class="btn-secondary" onclick="copyText('hl-script')">📋 Copy Script</button>
       <button class="btn-primary" onclick="document.getElementById('hl-modal').classList.remove('open')">Done</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── WAF INSTALL MODAL ── -->
+<div class="modal-backdrop" id="waf-install-modal">
+  <div class="modal modal-wide">
+    <h3>Install ModSecurity on a server</h3>
+    <p style="font-size:.84rem;color:var(--text-dim);margin-bottom:12px">
+      Run as root on <strong>each</strong> nginx server (Debian/Ubuntu, RHEL/Rocky/Alma/Oracle 8+, Amazon Linux 2023). It installs ModSecurity v3
+      for the nginx that's there — the distribution's module package where one matches, otherwise compiled against the installed nginx —
+      plus the OWASP Core Rule Set, the <code>nginx-manager-waf</code> event forwarder, and an apt/dnf hook that rebuilds the module
+      automatically whenever nginx is upgraded. Installing inspects nothing: the WAF stays off until you enable it here.
+      On a load balancer pair, run it on the standby first. Re-run it any time to repair or upgrade.
+    </p>
+    <div class="form-group"><textarea id="waf-script" class="code-editor" readonly style="min-height:300px;font-size:.76rem;border:1px solid var(--border);border-radius:var(--radius)"></textarea></div>
+    <div class="modal-actions">
+      <button class="btn-secondary" onclick="copyText('waf-script')">📋 Copy Script</button>
+      <button class="btn-primary" onclick="document.getElementById('waf-install-modal').classList.remove('open')">Done</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── WAF RULES EDITOR MODAL ── -->
+<div class="modal-backdrop" id="waf-rules-modal">
+  <div class="modal modal-wide">
+    <h3 id="waf-rules-title">Exclusions</h3>
+    <div class="form-hint" id="waf-rules-hint" style="margin:-4px 0 10px"></div>
+    <div class="form-group"><textarea id="waf-rules-text" class="code-editor" spellcheck="false" style="min-height:280px;font-size:.78rem;border:1px solid var(--border);border-radius:var(--radius)"></textarea></div>
+    <details style="font-size:.78rem;color:var(--text-dim);margin-bottom:8px"><summary>Whole file as deployed</summary><pre id="waf-rules-full" class="preview-pane" style="white-space:pre;overflow:auto;max-height:260px"></pre></details>
+    <div class="modal-actions">
+      <button class="btn-secondary" onclick="document.getElementById('waf-rules-modal').classList.remove('open')">Cancel</button>
+      <button class="btn-primary op-only" onclick="wafRulesSave()">💾 Save (stage)</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── WAF EXCLUSION BUILDER MODAL ── -->
+<div class="modal-backdrop" id="waf-ex-modal">
+  <div class="modal">
+    <h3>🧱 Exclude a false positive</h3>
+    <div class="form-hint" id="waf-ex-req" style="margin:-4px 0 10px"></div>
+    <div class="form-group"><label>Rule</label><select id="waf-ex-rule" onchange="wafExTargetFromRule();wafExUi();wafExPreview()"></select></div>
+    <div class="form-group"><label>For</label>
+      <select id="waf-ex-scope" onchange="wafExPreview()"><option value="site">This site only</option><option value="global">All sites on this server</option></select></div>
+    <div class="form-group"><label>Where</label>
+      <select id="waf-ex-where" onchange="wafExUi();wafExPreview()"><option value="all">Every path</option><option value="path">Only paths starting with…</option></select>
+      <input type="text" id="waf-ex-path" style="margin-top:6px" oninput="wafExPreview()" /></div>
+    <div class="form-group"><label>What</label>
+      <select id="waf-ex-what" onchange="wafExUi();wafExPreview()"><option value="rule">The whole rule</option><option value="target">Only one parameter / cookie / header</option></select>
+      <input type="text" id="waf-ex-target" placeholder="ARGS:name, REQUEST_COOKIES:name, REQUEST_HEADERS:name" style="margin-top:6px" oninput="wafExPreview()" /></div>
+    <pre id="waf-ex-preview" class="preview-pane" style="white-space:pre-wrap;font-size:.76rem"></pre>
+    <div class="form-hint">Narrowest is safest: one parameter on one path keeps the rule working everywhere else. Staged — it reaches the server with the next Apply.</div>
+    <div class="modal-actions">
+      <button class="btn-secondary" onclick="document.getElementById('waf-ex-modal').classList.remove('open')">Cancel</button>
+      <button class="btn-primary op-only" onclick="wafExSave()">Add exclusion</button>
     </div>
   </div>
 </div>
@@ -1403,6 +1468,7 @@ function initSocket() {
   });
   S.socket.on('agents', debounce(loadAgents, 300));
   S.socket.on('remotelog', onRemoteLog);
+  S.socket.on('waf', debounce(({ agentId } = {}) => { if (agentId === S.currentAgentId && document.getElementById('tab-waf').classList.contains('active')) loadWaf(); }, 1000));
   S.socket.on('health', debounce(({ agentId } = {}) => { if (document.getElementById('tab-health').classList.contains('active')) loadHealth(); }, 1000));
   S.socket.on('history', ({ agentId } = {}) => { if (agentId === S.currentAgentId && document.getElementById('tab-history').classList.contains('active')) loadHistory(); });
   S.socket.on('cve', debounce(() => loadCves(), 500));
@@ -3173,6 +3239,7 @@ function switchTab(name) {
   if (name === 'terminal' && S.logPane !== 'ops') loadRemoteLogs();
   if (name === 'usage') loadUsage();
   if (name === 'health') loadHealth();
+  if (name === 'waf') loadWaf();
   if (name === 'history') loadHistory();
   if (name === 'cve') loadCves();
 }
@@ -3593,7 +3660,8 @@ function renderHealth() {
       d.targets.map(t => {
         const s = t.state, cfg = t.settings;
         const check = cfg.disabled ? '<span style="color:var(--text-dim)">off</span>' : cfg.type === 'http' ? `HTTP${cfg.tls ?? t.tls ? 'S' : ''} ${esc(cfg.path || '/')} → ${esc(cfg.expect || '200-399')}` : 'TCP';
-        return `<tr><td class="mono">${esc(t.key)}${s?.error && s.status !== 'up' ? `<div style="font-size:.72rem;color:#d03b3b">${esc(s.error)}</div>` : ''}</td>
+        const nm = t.displayName ? `<div style="font-weight:600;font-family:inherit">${esc(t.displayName)}${cfg.label ? '' : ' <span style="font-size:.68rem;color:var(--text-dim);font-weight:400" title="Taken from the config — set your own in Edit check">auto</span>'}</div>` : '';
+        return `<tr><td>${nm}<div class="mono" style="font-size:${t.displayName ? '.76rem;color:var(--text-dim)' : 'inherit'}">${esc(t.key)}</div>${s?.error && s.status !== 'up' ? `<div style="font-size:.72rem;color:#d03b3b">${esc(s.error)}</div>` : ''}</td>
           <td style="font-size:.76rem;color:var(--text-dim)">${esc(t.usedBy.join(', '))}</td><td style="font-size:.78rem">${check}</td>
           <td>${dot(s)}${s?.since ? `<div style="font-size:.7rem;color:var(--text-dim)">since ${esc(rlAgo(s.since))}</div>` : ''}</td>
           ${t.peers.map(p => `<td>${dot(p.state)}</td>`).join('')}
@@ -3619,6 +3687,8 @@ function hcOpen(key) {
   const t = S.hl.targets.find(x => x.key === key); const c = t.settings || {};
   _hcKey = key;
   document.getElementById('hc-key').textContent = key;
+  document.getElementById('hc-label').value = c.label || '';
+  document.getElementById('hc-label').placeholder = t.name || '(none found in the config)';
   document.getElementById('hc-type').value = c.type || 'tcp';
   document.getElementById('hc-path').value = c.path || '/';
   document.getElementById('hc-expect').value = c.expect || '200-399';
@@ -3631,7 +3701,7 @@ function hcOpen(key) {
 function hcUi() { document.getElementById('hc-http').style.display = document.getElementById('hc-type').value === 'http' ? '' : 'none'; }
 async function hcSave() {
   const type = document.getElementById('hc-type').value;
-  const settings = { type, disabled: document.getElementById('hc-off').checked };
+  const settings = { type, disabled: document.getElementById('hc-off').checked, label: document.getElementById('hc-label').value.trim() };
   if (type === 'http') Object.assign(settings, { path: document.getElementById('hc-path').value.trim() || '/', expect: document.getElementById('hc-expect').value.trim() || '200-399',
     hostHeader: document.getElementById('hc-host').value.trim(), tls: document.getElementById('hc-tls').checked });
   const r = await apiFetch('/api/health/targets', { method: 'PUT', body: { key: _hcKey, settings } });
@@ -3639,6 +3709,201 @@ async function hcSave() {
   document.getElementById('hc-modal').classList.remove('open');
   toast(r.staged.length ? `Saved — staged on ${r.staged.join(', ')}; apply to send it to the servers` : 'Saved', 'success');
   await loadAgents(); loadHealth();
+}
+
+// ─── WAF (ModSecurity v3 + OWASP CRS) ──────────────────
+S.waf = null;
+const WAF_MODES = { inherit: 'Global default', detect: 'Detect only', block: 'Block', off: 'Off' };
+async function loadWaf() {
+  const id = S.currentAgentId; if (!id) return;
+  const d = await apiFetch(`/api/agents/${id}/waf`);
+  if (!d || d.error || id !== S.currentAgentId) return;
+  S.waf = d;
+  renderWaf();
+}
+
+function renderWaf() {
+  const d = S.waf, a = currentAgent();
+  const gm = WAF_MODES[d.settings.mode];
+  let state, btns = '';
+  if (!d.installed && !d.enabled) {
+    state = `⚪ ModSecurity isn't installed on ${esc(a.name)} (the agent reports no ModSecurity module). Run the install script there as root —
+      it only installs; nothing is inspected until you enable the WAF here.`;
+  } else if (!d.enabled) {
+    state = d.pending ? '🟡 Turning the WAF off is staged — apply to finish.'
+      : `⚪ ModSecurity is installed on ${esc(a.name)} but not in use. Enabling deploys the engine settings and OWASP CRS ${esc(d.crsVersion)} in
+        <b>detect-only</b> mode (log, never block); then switch it on per site below.`;
+    btns = d.pending ? `<button class="btn-primary btn-sm op-only" onclick="doApply('WAF off')">🚀 Apply</button>`
+      : `<button class="btn-primary btn-sm op-only" onclick="wafEnable(true)">Enable &amp; apply</button>`;
+  } else {
+    const on = d.sites.filter(x => x.on).length;
+    const fw = d.forwarder.lastReport ? `events last received ${esc(rlAgo(d.forwarder.lastReport))}` : d.forwarder.configured ? 'no events received yet' : 'event forwarding off (no log receiver)';
+    state = `${d.pending ? '🟡 Changes staged — apply to send them.' : '🟢 WAF enabled.'} Default mode <b>${esc(gm)}</b>, paranoia level ${d.settings.paranoia}; ${on} of ${d.sites.length} site(s) protected; ${fw}.`
+      + (d.installed ? '' : ' <strong style="color:var(--warn)">The agent no longer reports the ModSecurity module — nginx -t will fail until it is reinstalled.</strong>');
+    btns = `${d.pending ? `<button class="btn-primary btn-sm op-only" onclick="doApply('WAF changes')">🚀 Apply</button>` : ''}<button class="btn-secondary btn-sm op-only" onclick="wafEnable(false)">Disable</button>`;
+  }
+  document.getElementById('waf-setup').innerHTML = `<span class="grow">${state}</span>${btns}${d.installScript ? '<button class="btn-secondary btn-sm" onclick="wafInstall()">Install script</button>' : ''}`;
+  if (!d.enabled) { document.getElementById('waf-body').innerHTML = ''; return; }
+
+  const s = d.settings;
+  const opt = (v, l, cur) => `<option value="${v}"${String(cur) === String(v) ? ' selected' : ''}>${esc(l)}</option>`;
+  const settings = `<div class="uv-card"><h4>Engine</h4>
+    <div class="sub">For every protected site on ${esc(a.name)}. Anomaly scoring: each matching CRS rule adds to a request's score (critical = 5);
+      a request is blocked when it reaches the threshold — in Block mode only.</div>
+    <div class="form-row">
+      <div class="form-group"><label>Default mode</label><select id="waf-mode">${opt('detect', 'Detect only — log, never block', s.mode)}${opt('block', 'Block — 403 over the threshold', s.mode)}${opt('off', 'Off — no inspection', s.mode)}</select></div>
+      <div class="form-group"><label>Paranoia level</label><select id="waf-pl">${[1, 2, 3, 4].map(n => opt(n, `${n}${n === 1 ? ' — fewest false positives' : n === 4 ? ' — strictest' : ''}`, s.paranoia)).join('')}</select></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label>Inbound threshold</label><input type="number" id="waf-in" min="1" max="1000" value="${s.inbound}"></div>
+      <div class="form-group"><label>Outbound threshold</label><input type="number" id="waf-out" min="1" max="1000" value="${s.outbound}"></div>
+      <div class="form-group"><label>Request body inspected (MB)</label><input type="number" id="waf-body-mb" min="1" max="1024" value="${s.bodyLimitMb}"></div>
+    </div>
+    <div class="toggle-group"><label for="waf-resp">Inspect responses (CRS data-leak rules; more CPU)</label>
+      <label class="toggle"><input type="checkbox" id="waf-resp"${s.responseBody ? ' checked' : ''}><span class="toggle-slider"></span></label></div>
+    <button class="btn-secondary btn-sm op-only" onclick="wafSaveSettings()">💾 Save (stage)</button></div>`;
+
+  const sites = `<div class="uv-card"><h4>Sites</h4>
+    <div class="sub">Turn the WAF on per site and, if needed, give a site its own mode. Start in Detect only, watch the events below, add exclusions
+      for false positives, then switch the site to Block.</div>
+    ${!d.sites.length ? '<div style="font-size:.82rem;color:var(--text-dim)">No sites found in the config.</div>' : `<table class="cve-table"><thead><tr><th>Site</th><th>WAF</th><th>Mode</th><th>Exclusions</th><th>Events</th></tr></thead><tbody>${
+      d.sites.map((x, i) => `<tr><td><div style="font-weight:600">${esc(x.label)}</div><div class="mono" style="font-size:.72rem;color:var(--text-dim)">${esc(x.serverName)} · ${esc(x.confPath.split('/').pop())}</div>
+          ${x.builderManaged ? '<div style="font-size:.72rem;color:var(--warn)">legacy Builder site — convert it to a reverse proxy to use the WAF</div>' : ''}
+          ${x.on && !x.ownRules ? `<div style="font-size:.72rem;color:var(--warn)">uses its own rules file (${esc(x.rulesFile || 'none')}) — switch off and on to use nginx-manager's</div>` : ''}</td>
+        <td><label class="toggle"><input type="checkbox" class="op-only"${x.on ? ' checked' : ''}${x.builderManaged ? ' disabled' : ''} onchange="wafSite(${i},{enabled:this.checked})"><span class="toggle-slider"></span></label></td>
+        <td><select onchange="wafSite(${i},{mode:this.value})"${x.builderManaged ? ' disabled' : ''}>${Object.entries(WAF_MODES).map(([k, l]) => opt(k, k === 'inherit' ? `${l} (${gm})` : l, x.mode)).join('')}</select></td>
+        <td>${x.exclusions} <button class="btn-secondary btn-xs" onclick="wafRules('site:${esc(x.key)}')"${x.builderManaged ? ' disabled' : ''}>Edit</button></td>
+        <td class="mono">${x.events || 0}</td></tr>`).join('')}</tbody></table>`}</div>`;
+
+  const global = `<div class="uv-card"><h4>Exclusions for all sites</h4>
+    <div class="sub">Loaded before the CRS rules (runtime exclusions: <code>ctl:ruleRemoveById</code>…) or after them (<code>SecRuleRemoveById</code>,
+      <code>SecRuleUpdateTargetById</code>). Site-specific ones belong in the site's own file (Sites → Edit).</div>
+    <button class="btn-secondary btn-sm" onclick="wafRules('before')">Before CRS</button> <button class="btn-secondary btn-sm" onclick="wafRules('after')">After CRS</button></div>`;
+
+  const top = d.topRules.length ? `<div class="uv-card"><h4>Most-hit rules</h4><div class="sub">Since nginx-manager last started. A rule hitting one site's normal traffic over and over is usually a false positive.</div>
+    <table class="cve-table"><thead><tr><th>Rule</th><th>Site</th><th>Hits</th><th>Paths</th><th></th></tr></thead><tbody>${d.topRules.map(r => `<tr>
+      <td><span class="mono">${esc(r.id)}</span><div style="font-size:.74rem;color:var(--text-dim)">${esc(r.msg)}</div></td><td class="mono">${esc(r.host || '—')}</td><td class="mono">${r.count}</td>
+      <td class="mono" style="font-size:.74rem">${r.paths.map(esc).join('<br>')}</td>
+      <td><button class="btn-secondary btn-xs op-only" onclick="wafExOpenTop('${esc(r.host)}','${esc(r.id)}')">Exclude…</button></td></tr>`).join('')}</tbody></table></div>` : '';
+
+  const evs = d.events;
+  const events = `<div class="uv-card"><h4>Recent events</h4>
+    <div class="sub">Requests that matched rules (from the audit log on ${esc(a.name)}; no bodies or cookies are sent here). In Detect only, a request over the
+      threshold shows <span class="badge badge-warn">would block</span>; in Block mode the status is 403.${d.forwarder.dropped ? ` ${d.forwarder.dropped} event(s) were summarised during bursts.` : ''}</div>
+    ${!evs.length ? '<div style="font-size:.82rem;color:var(--text-dim)">No events yet.</div>' : `<div style="overflow-x:auto;max-height:520px;overflow-y:auto"><table class="cve-table"><thead><tr><th>When</th><th>Site</th><th>Client</th><th>Request</th><th>Status</th><th>Rules</th><th></th></tr></thead><tbody>${
+      evs.map((e, i) => `<tr><td style="white-space:nowrap">${esc(rlAgo(e.at))}</td><td class="mono" style="font-size:.74rem">${esc(e.host || '—')}</td><td class="mono" style="font-size:.74rem">${esc(e.ip)}</td>
+        <td class="mono" style="font-size:.74rem;word-break:break-all">${esc(e.method)} ${esc(e.path)}</td>
+        <td>${e.status === 403 && e.anomaly ? '<span class="badge badge-danger">403 blocked</span>' : e.anomaly ? `<span class="badge badge-warn">would block</span> <span class="mono">${e.status}</span>` : `<span class="mono">${e.status}</span>`}</td>
+        <td style="font-size:.74rem">${e.rules.filter(r => !['949110', '959100', '980170', '980130'].includes(r.id)).map(r => `<div><span class="mono">${esc(r.id)}</span> ${esc(r.msg)}${r.data ? `<div style="color:var(--text-dim);word-break:break-all">${esc(r.data)}</div>` : ''}</div>`).join('') || '<span style="color:var(--text-dim)">anomaly score only</span>'}</td>
+        <td><button class="btn-secondary btn-xs op-only" onclick="wafExOpen(${i})">Exclude…</button></td></tr>`).join('')}</tbody></table></div>`}</div>`;
+
+  document.getElementById('waf-body').innerHTML = settings + sites + global + top + events;
+}
+
+async function wafEnable(on) {
+  if (!on && !confirm('Turn the WAF off on this server?\n\nEvery site stops being inspected. Exclusion files are kept (inert) for when you turn it back on.')) return;
+  const r = await apiFetch(`/api/agents/${S.currentAgentId}/waf`, { method: 'POST', body: { enabled: on } });
+  if (!r?.ok) { toast(`❌ ${r?.error || 'failed'}`, 'error'); return; }
+  await loadAgents(); await loadWaf();
+  doApply(on ? 'Enable WAF' : 'Disable WAF');
+}
+function wafInstall() {
+  document.getElementById('waf-script').value = S.waf.installScript;
+  document.getElementById('waf-install-modal').classList.add('open');
+}
+async function wafStaged(r, what) {
+  if (!r?.ok) { toast(`❌ ${r?.error || 'failed'}`, 'error'); return false; }
+  toast(`${what} — staged; Apply to send it to the server`, 'success');
+  await loadAgents(); await loadWaf();
+  return true;
+}
+async function wafSaveSettings() {
+  const v = id => document.getElementById(id).value;
+  const r = await apiFetch(`/api/agents/${S.currentAgentId}/waf/settings`, { method: 'PUT', body: {
+    mode: v('waf-mode'), paranoia: +v('waf-pl'), inbound: +v('waf-in'), outbound: +v('waf-out'), bodyLimitMb: +v('waf-body-mb'),
+    responseBody: document.getElementById('waf-resp').checked } });
+  wafStaged(r, 'WAF settings saved');
+}
+async function wafSite(i, change) {
+  const x = S.waf.sites[i];
+  const r = await apiFetch(`/api/agents/${S.currentAgentId}/waf/sites`, { method: 'PUT', body: { confPath: x.confPath, key: x.key, ...change } });
+  wafStaged(r, `${x.label}: ${change.enabled === undefined ? `mode ${WAF_MODES[change.mode]}` : change.enabled ? 'WAF on' : 'WAF off'}`);
+}
+
+let _wafWhich = null;
+async function wafRules(which) {
+  const d = await apiFetch(`/api/agents/${S.currentAgentId}/waf/rules?which=${encodeURIComponent(which)}`);
+  if (!d || d.error) { toast(d?.error || 'failed', 'error'); return; }
+  _wafWhich = which;
+  const site = which.startsWith('site:') ? S.waf.sites.find(x => `site:${x.key}` === which) : null;
+  document.getElementById('waf-rules-title').textContent = site ? `Exclusions for ${site.label}` : which === 'before' ? 'Exclusions for all sites — before CRS' : 'Exclusions for all sites — after CRS';
+  document.getElementById('waf-rules-hint').innerHTML = `<span class="mono">${esc(d.path)}</span> — ${site
+    ? 'loaded after CRS for this site only: <code>SecRuleRemoveById</code>, <code>SecRuleUpdateTargetById</code>, or path rules with <code>ctl:</code> actions (ids 10000-99999).'
+    : which === 'before' ? 'runtime rules with <code>ctl:</code> actions, ids 10000-99999.' : '<code>SecRuleRemoveById</code> / <code>SecRuleUpdateTargetById</code> for every site.'}
+    Checked by <code>nginx -t</code> when applied — a mistake rolls the apply back.`;
+  document.getElementById('waf-rules-text').value = d.text;
+  document.getElementById('waf-rules-full').textContent = d.full || '(not deployed yet)';
+  document.getElementById('waf-rules-modal').classList.add('open');
+}
+async function wafRulesSave() {
+  const r = await apiFetch(`/api/agents/${S.currentAgentId}/waf/rules?which=${encodeURIComponent(_wafWhich)}`, { method: 'PUT', body: { text: document.getElementById('waf-rules-text').value } });
+  if (await wafStaged(r, 'Exclusions saved')) document.getElementById('waf-rules-modal').classList.remove('open');
+}
+
+// exclusion builder
+let _wafEx = null;
+function wafExOpen(i) {
+  const e = S.waf.events[i];
+  const rules = e.rules.filter(r => !['949110', '959100', '980170', '980130'].includes(r.id));
+  if (!rules.length) { toast('Only the anomaly-score rule matched here — nothing specific to exclude', 'info'); return; }
+  wafExShow({ host: e.host, path: e.path, rules, req: `${e.method} ${e.path} on ${e.host || 'unknown host'}` });
+}
+function wafExOpenTop(host, id) {
+  const r = S.waf.topRules.find(x => x.host === host && x.id === id);
+  const ev = S.waf.events.find(e => e.host === host && e.rules.some(x => x.id === id));
+  wafExShow({ host, path: r?.paths[0] || '/', rules: [ev?.rules.find(x => x.id === id) || { id, msg: r?.msg || '', data: '' }], req: `${r?.count || 0} hits on ${host}` });
+}
+function wafExShow(ctx) {
+  const site = S.waf.sites.find(x => x.serverName.split(/\s+/).includes(ctx.host));
+  _wafEx = { ...ctx, site };
+  document.getElementById('waf-ex-req').textContent = ctx.req + (site ? '' : ' — no site here serves this host name, so only "All sites" works');
+  document.getElementById('waf-ex-rule').innerHTML = ctx.rules.map(r => `<option value="${esc(r.id)}">${esc(r.id)} — ${esc(r.msg)}</option>`).join('');
+  document.getElementById('waf-ex-scope').value = site ? 'site' : 'global';
+  document.getElementById('waf-ex-scope').options[0].disabled = !site;
+  document.getElementById('waf-ex-where').value = 'all';
+  document.getElementById('waf-ex-path').value = ctx.path.replace(/[^/]*$/, '') || '/';
+  document.getElementById('waf-ex-what').value = 'rule';
+  document.getElementById('waf-ex-target').value = '';
+  wafExTargetFromRule();
+  wafExUi(); wafExPreview();
+  document.getElementById('waf-ex-modal').classList.add('open');
+}
+// "Matched Data: … found within ARGS:q: …" → ARGS:q
+function wafExTargetFromRule() {
+  const r = _wafEx.rules.find(x => x.id === document.getElementById('waf-ex-rule').value);
+  const m = /found within ((?:ARGS|ARGS_NAMES|REQUEST_COOKIES|REQUEST_HEADERS|XML|FILES)(?::[A-Za-z0-9_.\-\[\]]+)?)/.exec(r?.data || '');
+  if (m) { document.getElementById('waf-ex-target').value = m[1]; document.getElementById('waf-ex-what').value = 'target'; }
+}
+function wafExUi() {
+  document.getElementById('waf-ex-path').style.display = document.getElementById('waf-ex-where').value === 'path' ? '' : 'none';
+  document.getElementById('waf-ex-target').style.display = document.getElementById('waf-ex-what').value === 'target' ? '' : 'none';
+}
+function wafExBody() {
+  const where = document.getElementById('waf-ex-where').value, what = document.getElementById('waf-ex-what').value;
+  return { scope: document.getElementById('waf-ex-scope').value, site: _wafEx.site?.key, ruleId: document.getElementById('waf-ex-rule').value,
+    path: where === 'path' ? document.getElementById('waf-ex-path').value.trim() : '', target: what === 'target' ? document.getElementById('waf-ex-target').value.trim() : '',
+    comment: `false positive: ${_wafEx.req}` };
+}
+function wafExPreview() {
+  const b = wafExBody();
+  const line = !b.path ? (b.target ? `SecRuleUpdateTargetById ${b.ruleId} "!${b.target}"` : `SecRuleRemoveById ${b.ruleId}`)
+    : `SecRule REQUEST_FILENAME "@beginsWith ${b.path}" "id:<next free>,phase:1,pass,nolog,${b.target ? `ctl:ruleRemoveTargetById=${b.ruleId};${b.target}` : `ctl:ruleRemoveById=${b.ruleId}`}"`;
+  const file = b.scope === 'site' ? `sites/${_wafEx.site?.key || ''} rules` : b.path ? 'exclusions before CRS' : 'exclusions after CRS';
+  document.getElementById('waf-ex-preview').textContent = `→ ${file}\n${line}`;
+}
+async function wafExSave() {
+  const r = await apiFetch(`/api/agents/${S.currentAgentId}/waf/exclusions`, { method: 'POST', body: wafExBody() });
+  if (await wafStaged(r, 'Exclusion added')) document.getElementById('waf-ex-modal').classList.remove('open');
 }
 
 // ─── HISTORY & ROLLBACK ───────────────────────────────
