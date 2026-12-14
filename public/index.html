@@ -4774,7 +4774,7 @@ function renderCves() {
   const n = me.nginx;
   const sev = s => `<span class="cve-sev ${esc(s)}">${s === 'major' ? '⛔' : s === 'medium' ? '⚠' : 'ℹ'} ${esc(s)}</span>`;
   const statusText = f => f.status === 'affected' ? '<strong style="color:var(--text)">Affected</strong>'
-    : f.status === 'info' ? 'Informational'
+    : f.status === 'info' ? esc(f.note || 'Informational')
     : `Vulnerable version, but ${esc(f.feature)} isn't used in this server's config`;
   const ids = f => (f.cves.length ? f.cves : [f.id]).map(c => /^CVE-/.test(c)
     ? `<a href="https://www.cve.org/CVERecord?id=${esc(c)}" target="_blank" rel="noopener noreferrer">${esc(c)}</a>` : esc(c)).join('<br>');
@@ -4785,7 +4785,8 @@ function renderCves() {
 
   let html = '';
   const nAff = n ? n.findings.filter(f => f.status === 'affected') : [];
-  const nOther = n ? n.findings.filter(f => f.status !== 'affected') : [];
+  const nOther = n ? n.findings.filter(f => f.status === 'not_in_use') : [];
+  const nInfo = n ? n.findings.filter(f => f.status === 'info') : [];
   html += `<div class="uv-tiles" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr))">
     <div class="uv-tile"><div class="l">nginx</div><div class="v">${esc(n?.version || currentAgent()?.nginxVersion || '—')}</div>
       <div class="s">${!n ? (src.nginx.at ? 'version not reported yet' : 'advisories not downloaded yet') : nAff.length ? `<span style="color:#d03b3b">⛔ ${nAff.length} affecting this server</span>` : '✓ no known vulnerabilities apply'}</div></div>
@@ -4796,7 +4797,10 @@ function renderCves() {
   </div>`;
   html += `<div class="uv-card"><h4>nginx ${esc(n?.version || '')}</h4><div class="sub">Advisories whose vulnerable range includes this version. Module-specific ones are checked against this server's config.</div>
     ${!n ? '<div style="font-size:.8rem;color:var(--text-dim)">Waiting for the advisory list or the agent to report its nginx version.</div>'
-      : n.findings.length ? table([...nAff, ...nOther]) : '<div style="font-size:.85rem;color:var(--success)">✓ None of the nginx.org advisories apply to this version.</div>'}</div>`;
+      : nAff.length || nOther.length ? table([...nAff, ...nOther]) : '<div style="font-size:.85rem;color:var(--success)">✓ None of the nginx.org advisories apply to this version.</div>'}
+    ${nInfo.length ? `<details style="margin-top:10px"><summary style="cursor:pointer;font-size:.8rem;color:var(--text-dim)">Informational — not counted (${nInfo.length})</summary>
+      <div class="sub" style="margin:6px 0">Listed on nginx.org but not treated as a vulnerability in nginx (no fix exists or will be made), or rated severity "none". Nothing to do on the server.</div>
+      ${table(nInfo)}</details>` : ''}</div>`;
   if (me.agent) html += `<div class="uv-card"><h4>nginx-agent ${esc(me.agent.version)}</h4><div class="sub">OSV.dev, Go module github.com/nginx/agent/v3</div>
     ${me.agent.findings.length ? table(me.agent.findings) : '<div style="font-size:.85rem;color:var(--success)">✓ No known vulnerabilities.</div>'}</div>`;
   const others = d.servers.filter(x => x.id !== me.id);

@@ -8,7 +8,7 @@ const HTML = `<ul>
 <li><p>Buffer overflow when using ngx_http_v3_module<br>Severity: medium<br><a href="https://example.com/a1">Advisory</a><br><a href="https://www.cve.org/CVERecord?id=CVE-2099-0001">CVE-2099-0001</a><br>Not vulnerable: 1.31.6+, 1.30.5+<br>Vulnerable: 1.29.2-1.31.5</p></li>
 <li><p>Buffer overflow when using map and regex<br>Severity: <b>major</b><br><a href="https://example.com/a2">Advisory</a><br><a href="https://www.cve.org/CVERecord?id=CVE-2099-0002">CVE-2099-0002</a><br>Not vulnerable: 1.31.3+, 1.30.4+<br>Vulnerable: 0.9.6-1.31.2</p></li>
 <li><p>1-byte memory overwrite in resolver<br>Severity: medium<br><a href="https://www.cve.org/CVERecord?id=CVE-2099-0003">CVE-2099-0003</a><br>Not vulnerable: 1.21.0+, 1.20.1+<br>Vulnerable: 0.6.18-1.20.0</p></li>
-<li><p>Escape sequences in log<br>Severity: none<br><a href="https://www.cve.org/CVERecord?id=CVE-2009-4487">CVE-2009-4487</a><br>Not vulnerable: none<br>Vulnerable: all</p></li>
+<li><p>Escape sequences in log<br><a href="https://www.cve.org/CVERecord?id=CVE-2009-4487">CVE-2009-4487</a><br>Not vulnerable: none<br>Vulnerable: all</p></li>
 <li><p>Directory traversal<br>Severity: major<br>Not vulnerable: 1.3.1+<br>Vulnerable: nginx/Windows 0.7.52-1.3.0</p></li>
 <li><p>Two ranges<br>Severity: low<br>Not vulnerable: 1.5.0+, 1.4.1+<br>Vulnerable: 1.1.4-1.2.8, 1.3.9-1.4.0</p></li>
 </ul>`;
@@ -40,6 +40,8 @@ test('assesses a server: config decides module-specific advisories', () => {
   assert.strictEqual(by['CVE-2099-0001'].status, 'not_in_use');        // no quic / http3
   assert.strictEqual(by['CVE-2099-0001'].feature, 'HTTP/3 (QUIC)');
   assert.strictEqual(by['CVE-2009-4487'].status, 'info');
+  assert.match(by['CVE-2009-4487'].note, /No nginx version fixes this/);
+  assert.strictEqual(by['CVE-2009-4487'].fixedIn, null);
   assert.ok(!by['CVE-2099-0003']);                                      // not in range
   assert.ok(!r.findings.some(f => /traversal/.test(f.title)));          // Windows only
   assert.strictEqual(r.findings[0].id, 'CVE-2099-0002');                // affected first
