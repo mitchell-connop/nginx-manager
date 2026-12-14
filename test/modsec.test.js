@@ -153,3 +153,64 @@ test('install script wraps both helpers and runs the installer', () => {
   assert.match(s, new RegExp(`CRS_VER=${m.CRS_VERSION.replace(/\./g, '\\.')}`));    // installer and manager agree on CRS
   assert.throws(() => m.installScript('x\nNMMODSEC\n', ''), /terminator/);
 });
+
+test('proxyfile reports each site\'s WAF lines and its own text range', () => {
+  const pf = require('../lib/proxyfile');
+  const on = m.setSiteWaf(SITES, 'media.example.com', true, m.siteFile(D, 'media.example.com'));
+  const [media, home] = ['media.example.com', 'home.example.com'].map(k => pf.findSites(on).find(s => s.key === k));
+  assert.deepStrictEqual(media.waf, { on: true, rulesFile: m.siteFile(D, 'media.example.com') });
+  assert.deepStrictEqual(home.waf, { on: false, rulesFile: null });
+  // the range starts at the site's header comment and covers its upstream, redirect and main blocks
+  const text = on.slice(media._range.start, media._range.end);
+  assert.match(text, /^# =+\n# Media\n/);
+  assert.match(text, /upstream media_pool[\s\S]*return 301[\s\S]*modsecurity on;[\s\S]*\}$/);
+  assert.ok(!text.includes('home.example.com'));
+  // an edit to one site leaves the other's text identical
+  const homeBefore = SITES.slice(...(r => [r.start, r.end])(pf.findSites(SITES).find(s => s.key === 'home.example.com')._range));
+  assert.strictEqual(on.slice(home._range.start, home._range.end), homeBefore);
+});
+
+test('heartbeat: module mismatch, failed rebuild, stale binary, silence', () => {
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  const hb = x => m.normaliseHeartbeat({ nginx: '1.31.11', built: '1.31.11', method: 'build', crs: '4.31.0', ...x }, now - 30e3);
+  assert.strictEqual(m.assessHeartbeat(hb({}), now).state, 'ok');
+  const mis = m.assessHeartbeat(hb({ nginx: '1.31.12' }), now);
+  assert.strictEqual(mis.state, 'mismatch');
+  assert.match(mis.message, /built for nginx 1\.31\.11 but nginx 1\.31\.12.*rebuild/);
+  assert.strictEqual(m.assessHeartbeat(hb({ nginx: '1.24.0', built: '1.26.0', method: 'package:libnginx-mod-http-modsecurity' }), now).state, 'ok');   // packages track nginx themselves
+  assert.strictEqual(m.assessHeartbeat(hb({ error: '2026-12-14T11:00:00Z module build failed' }), now).state, 'error');
+  assert.strictEqual(m.assessHeartbeat(hb({ stale: true }), now).state, 'stale');
+  assert.strictEqual(m.assessHeartbeat(m.normaliseHeartbeat({}, now - 10 * 60e3), now).state, 'silent');
+  assert.strictEqual(m.assessHeartbeat(null).state, 'unknown');
+});
+
+test('events survive a restart', () => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'nm-wafev-'));
+  const file = path.join(dir, 'waf-events.json');
+  const ev = m.normaliseEvent('a1', { host: 'x.example.com', path: '/', status: 403, rules: [{ id: '942100', msg: 'SQLi' }] });
+  const w = new m.WafEvents(10, file);
+  w.save();                                   // nothing new: no file written
+  assert.ok(!fs.existsSync(file));
+  w.add(ev); w.noteDropped('a1', 3); w.save();
+  const w2 = new m.WafEvents(10, file);
+  assert.strictEqual(w2.recent('a1').length, 1);
+  assert.strictEqual(w2.dropped.get('a1'), 3);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('forwarder heartbeat reads the installer state and last error', () => {
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'nm-wafhb-'));
+  fs.writeFileSync(path.join(dir, 'state'), 'method=build\nnginx_version=1.31.11\nlibmodsecurity=package 3.0.14\nconnector=1.0.4\n');
+  fs.writeFileSync(path.join(dir, 'error'), '2026-12-14T11:00:00Z module build failed\n');
+  fs.mkdirSync(path.join(dir, 'crs-4.31.0')); fs.symlinkSync('crs-4.31.0', path.join(dir, 'crs'));
+  const py = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("w", sys.argv[1]); w = importlib.util.module_from_spec(spec); spec.loader.exec_module(w)
+d = sys.argv[2]; w.STATE, w.ERROR, w.CRS_LINK = d + "/state", d + "/error", d + "/crs"
+print(json.dumps(w.heartbeat()))`;
+  const out = JSON.parse(require('child_process').execFileSync('python3', ['-c', py, path.join(__dirname, '..', 'helper', 'nm-waf.py'), dir], { env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } }).toString());
+  const h = m.normaliseHeartbeat(out.hb);
+  assert.deepStrictEqual([h.built, h.method, h.crs, h.connector], ['1.31.11', 'build', '4.31.0', '1.0.4']);
+  assert.match(h.error, /module build failed/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

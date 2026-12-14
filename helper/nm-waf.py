@@ -12,11 +12,13 @@ through NGINX Agent; without it the forwarder idles. Python 3 standard library o
 
 import json
 import os
+import re
 import socket
+import subprocess
 import sys
 import time
 
-VERSION = "1.0"
+VERSION = "1.1"
 CONFIG = sys.argv[1] if len(sys.argv) > 1 else "/etc/nginx/nginx-manager/modsec/forwarder.json"
 HOSTNAME = socket.gethostname().split(".")[0] or "nginx"
 MAX_PER_SEC = 20           # flood guard: an attack burst is summarised, not relayed line by line
@@ -80,6 +82,61 @@ def summarise(rec):
     }
 
 
+STATE = "/var/lib/nginx-manager/modsecurity.state"
+ERROR = "/var/lib/nginx-manager/modsecurity.error"
+CRS_LINK = "/usr/local/share/nginx-manager/modsec/crs"
+HEARTBEAT = 60
+
+
+def nginx_version():
+    for exe in ("/usr/sbin/nginx", "/usr/local/sbin/nginx", "/usr/local/nginx/sbin/nginx"):
+        if os.path.exists(exe):
+            try:
+                out = subprocess.run([exe, "-v"], capture_output=True, text=True, timeout=5).stderr
+                m = re.search(r"nginx/([0-9.]+)", out)
+                return m.group(1) if m else ""
+            except (OSError, subprocess.SubprocessError):
+                return ""
+    return ""
+
+
+def running_stale():
+    # the master still runs a binary that an upgrade replaced (restart/USR2 pending)
+    for pid_file in ("/run/nginx.pid", "/var/run/nginx.pid"):
+        try:
+            with open(pid_file) as f:
+                return os.readlink("/proc/%d/exe" % int(f.read().strip())).endswith("(deleted)")
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def heartbeat():
+    st = {}
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                st[k] = v
+    except OSError:
+        pass
+    err = ""
+    try:
+        with open(ERROR, encoding="utf-8") as f:
+            err = f.read().strip()[:400]
+    except OSError:
+        pass
+    try:
+        crs = os.path.basename(os.readlink(CRS_LINK)).replace("crs-", "")
+    except OSError:
+        crs = ""
+    return {"waf": VERSION, "hb": {
+        "nginx": nginx_version(), "built": st.get("nginx_version", ""), "method": st.get("method", ""),
+        "lib": st.get("libmodsecurity", "")[:80], "connector": st.get("connector", ""), "crs": crs,
+        "error": err, "stale": running_stale(),
+    }}
+
+
 def send(sock, addr, payload):
     stamp = time.strftime("%b %d %H:%M:%S")
     msg = "<132>%s %s %s: %s" % (stamp, HOSTNAME, "nginx_waf", json.dumps(payload, separators=(",", ":")))
@@ -138,6 +195,7 @@ class Follower:
 def main():
     sock, follower, path = None, None, None
     window, sent, dropped = int(time.time()), 0, 0
+    last_hb = 0
     while True:
         cfg = load()
         if not cfg:
@@ -150,6 +208,9 @@ def main():
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         if sock is None or sock.family != family:
             sock = socket.socket(family, socket.SOCK_DGRAM)
+        if time.time() - last_hb >= HEARTBEAT:
+            last_hb = time.time()
+            send(sock, (host, port), heartbeat())
         for raw in follower.lines():
             if not raw.strip() or len(raw) > MAX_LINE:
                 continue

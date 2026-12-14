@@ -185,6 +185,7 @@ function publicAgent(a) {
     online: mp.isOnline(a.id),
     pendingChanges: Object.keys(st.draft).length,
     health: mp.health.get(a.id) || [],
+    waf: wafHealth.has(a.id) ? modsec.assessHeartbeat(wafHealth.get(a.id)) : null,
   };
 }
 
@@ -1412,11 +1413,40 @@ logReceiver.on('health', agentId => {     // live refresh of the Health tab, at 
 // ---------------------------------------------------------------------------
 const MODSEC_INSTALLER = fs.readFileSync(path.join(__dirname, 'helper', 'nm-modsecurity.sh'), 'utf8');
 const WAF_FORWARDER = fs.readFileSync(path.join(__dirname, 'helper', 'nm-waf.py'), 'utf8');
-const wafEvents = new modsec.WafEvents(2000);
+const wafEvents = new modsec.WafEvents(2000, path.join(store.DATA_DIR, 'waf-events.json'));
+setInterval(() => { try { wafEvents.save(); } catch (e) { console.warn('[nginx-manager] waf events save:', e.message); } }, 60e3).unref();
 const wafLastReport = new Map();     // agentId -> ISO time of the forwarder's last packet
+const wafHealth = new Map();         // agentId -> normalised heartbeat (module/nginx/CRS versions, last error)
+const wafHealthState = new Map();    // agentId -> last assessed state, for alert transitions
 let wafEmitTimer = null;
+
+function wafHealthCheck(agentId) {
+  const agent = store.findAgent(agentId);
+  if (!agent || !wafHealth.has(agentId)) return;
+  const a = modsec.assessHeartbeat(wafHealth.get(agentId));
+  const prev = wafHealthState.get(agentId) || 'ok';
+  wafHealthState.set(agentId, a.state);
+  if (a.state !== prev) io.emit('agents');
+  const bad = s => s === 'mismatch' || s === 'error';
+  if (bad(a.state) && a.state !== prev) {
+    mp.log(agentId, `🧱 WAF: ${a.message}`);
+    alerts.notify({ event: 'waf_module', key: `waf:${agentId}`, server: agent.name, group: agent.group || null,
+      title: `WAF module problem on ${agent.name}`, message: a.message }).catch(() => {});
+  } else if (bad(prev) && a.state === 'ok') {
+    alerts.notify({ event: 'waf_module', key: `waf:${agentId}`, recovery: true, server: agent.name, group: agent.group || null,
+      title: `WAF module OK again on ${agent.name}`, message: a.message }).catch(() => {});
+  }
+}
+
 logReceiver.on('waf', (agentId, msg) => {
   wafLastReport.set(agentId, new Date().toISOString());
+  if (msg && msg.hb) {
+    const prev = wafHealth.get(agentId);
+    wafHealth.set(agentId, modsec.normaliseHeartbeat(msg.hb));
+    wafHealthCheck(agentId);
+    if (!prev || JSON.stringify({ ...prev, at: 0 }) !== JSON.stringify({ ...wafHealth.get(agentId), at: 0 })) io.emit('waf', { agentId });
+    return;
+  }
   if (msg && msg.dropped) { wafEvents.noteDropped(agentId, msg.dropped); return; }
   const ev = modsec.normaliseEvent(agentId, msg);
   if (!ev) return;
@@ -1484,6 +1514,7 @@ app.get('/api/agents/:id/waf', requireAuth, async (req, res) => {
     installed: wafInstalled(agent), modules: agent.nginxModules || [], enabled, pending,
     settings: modsec.parseSettings(readFileContent(st, p.main)) || modsec.DEFAULTS,
     crsVersion: modsec.CRS_VERSION, files: p,
+    server: { ...modsec.assessHeartbeat(wafHealth.get(agent.id)), report: wafHealth.get(agent.id) || null },
     forwarder: { configured: !!desired[p.forwarder], lastReport: wafLastReport.get(agent.id) || null, receiver: !!LOG_PORT,
       dropped: wafEvents.dropped.get(agent.id) || 0 },
     sites: sites.map(x => ({ ...x, events: wafEvents.list.reduce((n, e) => n + (e.agentId === agent.id && x.serverName.split(/\s+/).includes(e.host) ? 1 : 0), 0) })),
@@ -2200,8 +2231,48 @@ function splitSiteId(id) {
 }
 
 // Server blocks from every .conf file, grouped into sites by server_name.
+// How the WAF looks for the sites of a server: whether it's enabled at all, the global mode, each site's own mode
+function wafInfo(agent, st = store.readState(agent.id)) {
+  const dir = nginxDir(agent);
+  const p = modsec.paths(dir);
+  const desired = store.desiredFiles(st);
+  const enabled = !!desired[p.main] && !!desired[p.http];
+  const global = (modsec.parseSettings(readFileContent(st, p.main)) || modsec.DEFAULTS).mode;
+  return {
+    dir, enabled, global,
+    site(w, key) {
+      if (!w || !w.on) return { on: false, mode: null, effective: 'off', enabled, global };
+      const own = w.rulesFile ? modsec.parseSiteRules(readFileContent(st, w.rulesFile) || '').mode : 'inherit';
+      return { on: true, mode: own, effective: !enabled ? 'off' : own === 'inherit' ? global : own, enabled, global,
+        ownRules: w.rulesFile === modsec.siteFile(dir, key), rulesFile: w.rulesFile };
+    },
+  };
+}
+
+// One site's status, not its file's: a change elsewhere in reverse-proxies.conf doesn't mark every site.
+// Also counts the site's WAF rules file (a mode change touches only that).
+function siteChangeInfo(st, f, content, x, waf) {
+  const out = { waf: waf.site(x.waf, x.key) };
+  const rulesDraft = out.waf.rulesFile && st.draft[out.waf.rulesFile];
+  if (f.status === 'added' || f.status === 'deleted') return { ...out, siteStatus: f.status };
+  const mine = content.slice(x._range.start, x._range.end);
+  let before = mine;
+  if (f.status === 'modified') {
+    const cur = store.currentFile(st, f.path);
+    const liveText = cur && store.getBlob(cur.hash) ? store.getBlob(cur.hash).toString('utf8') : '';
+    let prev = null;
+    try { prev = proxyfile.findSites(liveText).find(y => y.key === x.key) || null; } catch {}
+    if (!prev) return { ...out, siteStatus: 'added', siteDiff: unifiedDiff('', mine).slice(0, 4000) };
+    before = liveText.slice(prev._range.start, prev._range.end);
+  }
+  const changed = before !== mine;
+  return { ...out, siteStatus: changed || rulesDraft ? 'modified' : 'live',
+    siteDiff: changed ? unifiedDiff(before, mine).slice(0, 4000) : rulesDraft ? `(WAF rules ${out.waf.rulesFile.split('/').pop()} changed)` : '' };
+}
+
 function discoveredSites(agent) {
   const { st, files } = parsedConfFiles(agent.id);
+  const waf = wafInfo(agent, st);
   const managedPaths = new Set(builderSites(agent.id).map(s => s.confPath || siteConfPath(agent, s)));
   const zones = proxyfile.parseLimitZones(readFileContent(st, limitsPath(agent)) || '');
   const out = [];
@@ -2209,9 +2280,10 @@ function discoveredSites(agent) {
     // files nginx-manager generates (catch-all, status page, limits, logging) have their own UI
     if (managedPaths.has(f.path) || /\/00-nginx-manager-[^/]*\.conf$/.test(f.path)) continue;
     const content = readFileContent(st, f.path);
-    let sites;
-    try { sites = proxyfile.findSites(content).map(proxyfile.publicSite); }
-    catch { sites = null; }
+    let raw;
+    try { raw = proxyfile.findSites(content); }
+    catch { raw = null; }
+    const sites = raw && raw.map(x => ({ ...proxyfile.publicSite(x), ...siteChangeInfo(st, f, content, x, waf) }));
     if (!sites) {
       // unparseable file — fall back to the lightweight parser, read-only
       f.sites.forEach((x, i) => out.push({ ...x, id: siteId(f.path, `#${i}`), confPath: f.path, discovered: true,
@@ -2274,11 +2346,45 @@ function planProxyChange(agent, siteIdOrNull, body) {
   const texts = Object.entries(agentConfTexts(agent.id)).filter(([n]) => n !== plan.path && n !== lp).map(([, t]) => t);
   const limitsAfter = proxyfile.limitsFileText([...texts, plan.after], zones);
   if ((limitsBefore || null) !== limitsAfter) plan.extra = { path: lp, before: limitsBefore || '', after: limitsAfter };
+  planProxyWaf(agent, plan, body.waf, siteIdOrNull);
   return plan;
+}
+
+// body.waf = { enabled, mode: inherit|detect|block|off } from the popup; undefined = leave as is
+function planProxyWaf(agent, plan, want, siteIdOrNull) {
+  if (!want || typeof want !== 'object') return;
+  const st = store.readState(agent.id);
+  const waf = wafInfo(agent, st);
+  const mode = want.mode === undefined ? 'inherit' : String(want.mode);
+  if (mode !== 'inherit' && !modsec.MODES[mode]) throw Object.assign(new Error('WAF mode must be inherit, detect, block or off'), { status: 400 });
+  const f = plan.fields;
+  const oldKey = siteIdOrNull ? (splitSiteId(siteIdOrNull) || {}).key : null;
+  const key = f.serverName ? f.serverName.split(/\s+/)[0] : oldKey;
+  const site = proxyfile.findSites(plan.after).find(x => x.key === key);
+  if (!site) return;
+  const cur = proxyfile.wafState(site._main);
+  if (!want.enabled) {
+    if (cur.on || cur.rulesFile) plan.after = modsec.setSiteWaf(plan.after, key, false);
+    // a rules file only staged for this site (never applied) goes with it; an applied one keeps its exclusions
+    const own = cur.rulesFile || modsec.siteFile(waf.dir, key);
+    if (st.draft[own] && !store.currentFile(st, own)) plan.wafDrop = own;
+    return;
+  }
+  if (!waf.enabled) throw Object.assign(new Error('The WAF is not enabled on this server — enable it on the WAF tab first'), { status: 409 });
+  const rulesPath = modsec.siteFile(waf.dir, key);
+  // exclusions follow the site when it is renamed
+  const fromPath = cur.rulesFile || (oldKey ? modsec.siteFile(waf.dir, oldKey) : rulesPath);
+  const old = readFileContent(st, rulesPath) ?? readFileContent(st, fromPath);
+  const exclusions = typeof old === 'string' ? modsec.parseSiteRules(old).exclusions : '';
+  const text = modsec.siteRules(key, mode, exclusions);
+  if (readFileContent(st, rulesPath) !== text) plan.wafRules = { path: rulesPath, text };
+  if (!cur.on || cur.rulesFile !== rulesPath) plan.after = modsec.setSiteWaf(plan.after, key, true, rulesPath);
 }
 
 function stageProxyPlan(agent, plan) {
   if (plan.after !== plan.before) store.stageFile(agent.id, plan.path, plan.after);
+  if (plan.wafRules) stagePinned(agent.id, plan.wafRules.path, plan.wafRules.text);
+  if (plan.wafDrop) { const s2 = store.readState(agent.id); delete s2.draft[plan.wafDrop]; store.writeState(agent.id, s2); }
   if (plan.extra) {
     if (plan.extra.after) store.stageFile(agent.id, plan.extra.path, plan.extra.after);
     else if (store.currentFile(store.readState(agent.id), plan.extra.path)) store.stageDelete(agent.id, plan.extra.path);
@@ -2340,6 +2446,7 @@ app.post('/api/agents/:id/proxies/preview', requireAuth, (req, res) => {
   try {
     const plan = planProxyChange(agent, req.body && req.body.siteId, req.body || {});
     res.json({ path: plan.path, created: !!plan.created, diff: unifiedDiff(plan.before, plan.after),
+      wafRules: plan.wafRules ? { path: plan.wafRules.path, diff: unifiedDiff(readFileContent(store.readState(agent.id), plan.wafRules.path) || '', plan.wafRules.text) } : null,
       extra: plan.extra ? { path: plan.extra.path, diff: unifiedDiff(plan.extra.before, plan.extra.after || '') } : null });
   } catch (err) { sendError(res, err); }
 });
@@ -2364,7 +2471,7 @@ app.put('/api/agents/:id/proxies', requireAuth, (req, res) => {
     stageProxyPlan(agent, plan);
     io.emit('files', { agentId: agent.id });
     io.emit('agents');
-    res.json({ ok: true, path: plan.path, changed: plan.after !== plan.before });
+    res.json({ ok: true, path: plan.path, changed: plan.after !== plan.before || !!plan.wafRules || !!plan.wafDrop });
   } catch (err) { sendError(res, err); }
 });
 
@@ -2534,7 +2641,7 @@ usage.start();
 // CVE sources: first check shortly after start (agents report versions on connect), then every 6 h
 setTimeout(() => refreshCves().catch(() => {}), 20e3).unref();
 setInterval(() => refreshCves().catch(() => {}), 6 * 3600e3).unref();
-for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => { usage.save(); process.exit(0); });
+for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => { usage.save(); try { wafEvents.save(); } catch {} process.exit(0); });
 if (LOG_PORT) {
   logReceiver.start()
     .then(p => console.log(`[nginx-manager] log receiver listening on udp/${p}`))

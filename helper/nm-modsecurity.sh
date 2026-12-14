@@ -50,7 +50,10 @@ warn() { echo "nm-modsecurity: WARNING: $*" >&2; command -v logger >/dev/null &&
 die()  {
   local m="$*"
   [ -n "${NM_HOOK:-}" ] && m="$m — nginx keeps running, but will NOT start again until the module is rebuilt: $SELF rebuild"
-  echo "nm-modsecurity: ERROR: $m" >&2; command -v logger >/dev/null && logger -t nginx-manager-modsec "ERROR: $m" || true; exit 1
+  echo "nm-modsecurity: ERROR: $m" >&2; command -v logger >/dev/null && logger -t nginx-manager-modsec "ERROR: $m" || true
+  # read by the nginx-manager-waf forwarder and shown on the WAF tab
+  { install -d -m 755 "$STATE_DIR" && printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$m" > "$STATE_DIR/modsecurity.error"; } 2>/dev/null || true
+  exit 1
 }
 
 [ "$(id -u)" = 0 ] || die "run as root"
@@ -128,6 +131,7 @@ nginx_origin() {
 state_get() { [ -f "$STATE" ] && sed -n "s/^$1=//p" "$STATE" | head -1 || true; }
 state_write() {
   install -d -m 755 "$STATE_DIR"
+  rm -f "$STATE_DIR/modsecurity.error"
   cat > "$STATE" <<EOF
 method=$1
 nginx_version=$NGINX_VER
