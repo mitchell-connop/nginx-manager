@@ -63,6 +63,7 @@ const modsec = require('./lib/modsec');
 const { Alerts } = require('./lib/alerts');
 const defaultServer = require('./lib/defaultserver');
 const realip = require('./lib/realip');
+const { WafArchive, compileFilter } = require('./lib/wafarchive');
 const { ExternalAuth } = require('./lib/extauth');
 const fs = require('fs');
 const dgram = require('dgram');
@@ -1418,6 +1419,15 @@ const WAF_FORWARDER = fs.readFileSync(path.join(__dirname, 'helper', 'nm-waf.py'
 // a tuning period runs for a week or more: keep enough events to judge "ready to block?"
 const wafEvents = new modsec.WafEvents(10000, path.join(store.DATA_DIR, 'waf-events.json'));
 setInterval(() => { try { wafEvents.save(); } catch (e) { console.warn('[nginx-manager] waf events save:', e.message); } }, 60e3).unref();
+// every event, on disk for 14 days, for searching further back than the ring above
+const wafArchive = new WafArchive(path.join(store.DATA_DIR, 'waf-events'));
+if (!wafArchive.exists()) {          // first start with the archive: seed it with the events kept so far
+  for (const e of wafEvents.list) wafArchive.add(e);
+  try { wafArchive.flush(); } catch (e) { console.warn('[nginx-manager] waf archive seed:', e.message); }
+}
+setInterval(() => { try { wafArchive.flush(); } catch (e) { console.warn('[nginx-manager] waf archive flush:', e.message); } }, 5e3).unref();
+const pruneWafArchive = () => { try { wafArchive.prune(); } catch (e) { console.warn('[nginx-manager] waf archive prune:', e.message); } };
+pruneWafArchive(); setInterval(pruneWafArchive, 3600e3).unref();
 const wafLastReport = new Map();     // agentId -> ISO time of the forwarder's last packet
 const wafHealth = new Map();         // agentId -> normalised heartbeat (module/nginx/CRS versions, last error)
 const wafHealthState = new Map();    // agentId -> last assessed state, for alert transitions
@@ -1454,6 +1464,7 @@ logReceiver.on('waf', (agentId, msg) => {
   const ev = modsec.normaliseEvent(agentId, msg);
   if (!ev) return;
   wafEvents.add(ev);
+  if (!wafArchive.add(ev)) wafEvents.noteDropped(agentId, 1);   // day cap reached (attack burst)
   if (!wafEmitTimer) wafEmitTimer = setTimeout(() => { wafEmitTimer = null; io.emit('waf', { agentId }); }, 3000);
 });
 
@@ -1543,7 +1554,6 @@ app.get('/api/agents/:id/waf', requireAuth, async (req, res) => {
   const enabled = !!desired[p.main] && !!desired[p.http];
   const sites = wafSites(agent);
   const pending = Object.keys(st.draft).some(n => n === p.http || n.startsWith(p.dir + '/') || sites.some(x => x.confPath === n));
-  const names = new Set(sites.flatMap(x => x.serverName.split(/\s+/)));
   const settings = modsec.parseSettings(readFileContent(st, p.main)) || modsec.DEFAULTS;
   const mine = wafEvents.list.filter(e => e.agentId === agent.id);
   const text = n => { const t = readFileContent(st, n); return typeof t === 'string' ? t : ''; };
@@ -1567,9 +1577,23 @@ app.get('/api/agents/:id/waf', requireAuth, async (req, res) => {
       return { ...x, effective, events: mine.reduce((n, e) => n + (ns.includes(e.host) ? 1 : 0), 0),
         ready: modsec.readiness({ on: x.on, names: ns }, mine, { lastChange: wafLastChange(agent, x.rulesFile || x.rulesPath), effective, collectedSince: wafEvents.since }) };
     }),
-    events: wafEvents.recent(agent.id, { limit: 300 }).map(e => ({ ...e, site: names.has(e.host) ? e.host : null })),
+    retainDays: wafArchive.days,
     installScript: req.user.role === 'admin' ? modsec.installScript(MODSEC_INSTALLER, WAF_FORWARDER) : null,
   });
+});
+
+// search the event archive (newest first): ?kind=any|flagged|blocked|would|matched &site= &rule= &ip= &q= &hours= &limit= &offset=
+app.get('/api/agents/:id/waf/events', requireAuth, async (req, res) => {
+  const agent = requireAgent(req, res); if (!agent) return;
+  let filter;
+  try { filter = compileFilter(req.query); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 1), 1000);
+  const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+  try {
+    const r = await wafArchive.search(agent.id, filter, { limit, offset });
+    const names = new Set(wafSites(agent).flatMap(x => x.serverName.split(/\s+/)));
+    res.json({ ...r, retainDays: wafArchive.days, events: r.events.map(e => ({ ...e, site: names.has(e.host) ? e.host : null })) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // turn the WAF config on/off for a server (the module itself is installed by the script)
@@ -2748,7 +2772,7 @@ usage.start();
 // CVE sources: first check shortly after start (agents report versions on connect), then every 6 h
 setTimeout(() => refreshCves().catch(() => {}), 20e3).unref();
 setInterval(() => refreshCves().catch(() => {}), 6 * 3600e3).unref();
-for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => { usage.save(); try { wafEvents.save(); } catch {} process.exit(0); });
+for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => { usage.save(); try { wafEvents.save(); } catch {} try { wafArchive.flush(); } catch {} process.exit(0); });
 if (LOG_PORT) {
   logReceiver.start()
     .then(p => console.log(`[nginx-manager] log receiver listening on udp/${p}`))

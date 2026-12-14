@@ -3947,20 +3947,128 @@ function renderWaf() {
       <td class="mono">${g.count}${g.wouldBlock ? `<div style="font-size:.7rem;color:var(--warn)">${g.wouldBlock} over threshold</div>` : ''}</td>
       <td style="font-size:.74rem">${g.ips}${g.lan ? ` <span style="color:var(--text-dim)">(${g.lan === g.count ? 'all' : g.lan} LAN)</span>` : ''}</td>
       <td style="white-space:nowrap;font-size:.74rem">${esc(rlAgo(g.last))}</td>
-      <td>${g.covered ? '' : `<button class="btn-secondary btn-xs op-only" onclick="wafExGroup(${i})">Exclude…</button>`}</td></tr>`; }).join('')}</tbody></table></div></div>` : '';
+      <td style="white-space:nowrap"><button class="btn-secondary btn-xs" onclick="wafEvFromGroup(${i})" title="Show these events">Events</button>${g.covered ? '' : ` <button class="btn-secondary btn-xs op-only" onclick="wafExGroup(${i})">Exclude…</button>`}</td></tr>`; }).join('')}</tbody></table></div></div>` : '';
 
-  const evs = d.events;
-  const events = `<div class="uv-card"><h4>Recent events</h4>
-    <div class="sub">Requests that matched rules (from the audit log on ${esc(a.name)}; no bodies or cookies are sent here). In Detect only, a request over the
-      threshold shows <span class="badge badge-warn">would block</span>; in Block mode the status is 403.${d.forwarder.dropped ? ` ${d.forwarder.dropped} event(s) were summarised during bursts.` : ''}</div>
-    ${!evs.length ? '<div style="font-size:.82rem;color:var(--text-dim)">No events yet.</div>' : `<div style="overflow-x:auto;max-height:520px;overflow-y:auto"><table class="cve-table"><thead><tr><th>When</th><th>Site</th><th>Client</th><th>Request</th><th>Status</th><th>Rules</th><th></th></tr></thead><tbody>${
-      evs.map((e, i) => `<tr><td style="white-space:nowrap">${esc(rlAgo(e.at))}</td><td class="mono" style="font-size:.74rem">${esc(e.host || '—')}</td><td class="mono" style="font-size:.74rem">${esc(e.ip)}</td>
-        <td class="mono" style="font-size:.74rem;word-break:break-all">${esc(e.method)} ${esc(e.path)}</td>
-        <td>${e.status === 403 && e.anomaly ? '<span class="badge badge-danger">403 blocked</span>' : e.anomaly ? `<span class="badge badge-warn">would block</span> <span class="mono">${e.status}</span>` : `<span class="mono">${e.status}</span>`}</td>
-        <td style="font-size:.74rem">${e.rules.filter(r => !['949110', '959100', '980170', '980130'].includes(r.id)).map(r => `<div><span class="mono">${esc(r.id)}</span> ${esc(r.msg)}${r.data ? `<div style="color:var(--text-dim);word-break:break-all">${esc(r.data)}</div>` : ''}</div>`).join('') || '<span style="color:var(--text-dim)">anomaly score only</span>'}</td>
-        <td><button class="btn-secondary btn-xs op-only" onclick="wafExOpen(${i})">Exclude…</button></td></tr>`).join('')}</tbody></table></div>`}</div>`;
+  // the events card is kept across re-renders, so live updates don't interrupt typing in its filters
+  const body = document.getElementById('waf-body');
+  const keep = document.getElementById('waf-ev-card');
+  const ae = document.activeElement;
+  const focus = keep && keep.contains(ae) ? { id: ae.id, sel: typeof ae.selectionStart === 'number' ? [ae.selectionStart, ae.selectionEnd] : null } : null;
+  if (keep) keep.remove();
+  body.innerHTML = settings + sites + global + top + '<div id="waf-ev-slot"></div>';
+  const reuse = keep && keep.dataset.agent === S.currentAgentId;
+  document.getElementById('waf-ev-slot').replaceWith(reuse ? keep : wafEvBuild());
+  wafEvNotes();
+  if (focus) { const el = document.getElementById(focus.id); if (el) { el.focus(); if (focus.sel) try { el.setSelectionRange(...focus.sel); } catch {} } }
+  if (!reuse || !S.wafEv.offset) wafEvSearch();
+}
 
-  document.getElementById('waf-body').innerHTML = settings + sites + global + top + events;
+// ─── WAF event search (the on-disk archive, up to 14 days) ──────────────────
+const WAF_EV_DEFAULT = { kind: 'any', site: '', rule: '', ip: '', q: '', hours: '336' };
+const WAF_EV_PAGE = 200;
+S.wafEv = { f: { ...WAF_EV_DEFAULT }, offset: 0, res: null, seq: 0 };
+const WAF_EV_KINDS = { any: 'All events', flagged: 'Over threshold (blocked + would block)', blocked: 'Blocked (403)',
+  would: 'Would block (detect only)', matched: 'Under threshold (logged only)' };
+const WAF_EV_HOURS = { 1: 'Last hour', 6: 'Last 6 hours', 24: 'Last 24 hours', 72: 'Last 3 days', 168: 'Last 7 days', 336: 'Last 14 days' };
+function wafEvBuild() {
+  if (S.wafEv.agent !== S.currentAgentId) S.wafEv = { f: { ...WAF_EV_DEFAULT }, offset: 0, res: null, seq: S.wafEv.seq, agent: S.currentAgentId };
+  const f = S.wafEv.f, a = currentAgent();
+  const opts = (o, v) => Object.entries(o).map(([k, t]) => `<option value="${k}"${String(v) === String(k) ? ' selected' : ''}>${t}</option>`).join('');
+  const card = document.createElement('div');
+  card.className = 'uv-card'; card.id = 'waf-ev-card'; card.dataset.agent = S.currentAgentId;
+  card.innerHTML = `<h4>Events</h4>
+    <div class="sub">Requests that matched rules on ${esc(a ? a.name : '')}, kept for ${esc(String(S.waf.retainDays || 14))} days (no bodies or cookies are sent here). In Detect only, a request over the
+      threshold shows <span class="badge badge-warn">would block</span>; in Block mode the status is 403. Click a site, client or rule id to filter by it.<span id="waf-ev-dropped"></span></div>
+    <div class="rl-toolbar" style="margin-top:8px">
+      <select id="wef-kind" onchange="wafEvSet()">${opts(WAF_EV_KINDS, f.kind)}</select>
+      <input id="wef-site" list="wef-sites" placeholder="Site" value="${esc(f.site)}" oninput="wafEvSetDebounced()" style="width:170px" /><datalist id="wef-sites"></datalist>
+      <input id="wef-rule" placeholder="Rule: 942100, 942, 942100-942199" value="${esc(f.rule)}" oninput="wafEvSetDebounced()" style="width:200px" />
+      <input id="wef-ip" placeholder="Client: IP, range or prefix" value="${esc(f.ip)}" oninput="wafEvSetDebounced()" style="width:170px" />
+      <input id="wef-q" placeholder='Search path, rule text, matched data… ("phrase", -exclude)' value="${esc(f.q)}" oninput="wafEvSetDebounced()" style="flex:1;min-width:220px" />
+      <select id="wef-hours" onchange="wafEvSet()">${opts(WAF_EV_HOURS, f.hours)}</select>
+      <button class="btn-secondary btn-sm" onclick="wafEvClear()">Clear</button>
+    </div>
+    <div id="waf-ev-summary" style="font-size:.78rem;color:var(--text-dim);margin-bottom:6px"></div>
+    <div id="waf-ev-results"></div>`;
+  return card;
+}
+// parts of the card that follow the main WAF data (sites list, burst count)
+function wafEvNotes() {
+  const dl = document.getElementById('wef-sites');
+  if (dl) dl.innerHTML = [...new Set((S.waf.sites || []).flatMap(x => x.serverName.split(/\s+/)).filter(n => n && n !== '_'))]
+    .map(n => `<option value="${esc(n)}"></option>`).join('');
+  const dr = document.getElementById('waf-ev-dropped');
+  if (dr) dr.textContent = S.waf.forwarder && S.waf.forwarder.dropped ? ` ${S.waf.forwarder.dropped} event(s) were only counted, not kept, during bursts.` : '';
+}
+function wafEvRead() {
+  const v = id => (document.getElementById(id) || {}).value || '';
+  S.wafEv.f = { kind: v('wef-kind') || 'any', site: v('wef-site').trim(), rule: v('wef-rule').trim(), ip: v('wef-ip').trim(), q: v('wef-q'), hours: v('wef-hours') || '336' };
+}
+function wafEvSet() { wafEvRead(); S.wafEv.offset = 0; wafEvSearch(); }
+const wafEvSetDebounced = debounce(wafEvSet, 400);
+function wafEvClear() {
+  S.wafEv.f = { ...WAF_EV_DEFAULT }; S.wafEv.offset = 0;
+  const card = document.getElementById('waf-ev-card'); if (card) card.replaceWith(wafEvBuild());
+  wafEvNotes(); wafEvSearch();
+}
+// set one or more filters from a click (site / client / rule cell, or a false-positive group)
+function wafEvFilter(patch) {
+  S.wafEv.f = { ...S.wafEv.f, ...patch }; S.wafEv.offset = 0;
+  const card = document.getElementById('waf-ev-card');
+  if (card) { card.replaceWith(wafEvBuild()); wafEvNotes(); }
+  wafEvSearch();
+  const c = document.getElementById('waf-ev-card'); if (c) c.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+function wafEvFromGroup(i) {
+  const g = S.waf.groups[i];
+  wafEvFilter({ kind: 'any', site: g.host || '', rule: g.ruleId, ip: '', q: g.path ? `"${g.path}"` : '', hours: '336' });
+}
+function wafEvPage(dir) { S.wafEv.offset = Math.max(0, S.wafEv.offset + dir * WAF_EV_PAGE); wafEvSearch(); }
+async function wafEvSearch() {
+  const id = S.currentAgentId; if (!id) return;
+  const seq = ++S.wafEv.seq;
+  const f = S.wafEv.f;
+  const qs = new URLSearchParams({ limit: WAF_EV_PAGE, offset: S.wafEv.offset, hours: f.hours });
+  for (const k of ['kind', 'site', 'rule', 'ip', 'q']) if (f[k] && f[k] !== 'any') qs.set(k, f[k]);
+  const sum = document.getElementById('waf-ev-summary');
+  if (sum && !S.wafEv.res) sum.textContent = 'Searching…';
+  const r = await apiFetch(`/api/agents/${id}/waf/events?${qs}`);
+  if (seq !== S.wafEv.seq || id !== S.currentAgentId) return;     // a newer search started
+  if (!r || r.error) {
+    if (sum) sum.innerHTML = `<span style="color:var(--warn)">${esc((r && r.error) || 'Search failed')}</span>`;
+    S.wafEv.res = { events: [] }; document.getElementById('waf-ev-results').innerHTML = '';
+    return;
+  }
+  S.wafEv.res = r;
+  wafEvRender();
+}
+function wafEvRender() {
+  const r = S.wafEv.res, f = S.wafEv.f;
+  const sum = document.getElementById('waf-ev-summary'), out = document.getElementById('waf-ev-results');
+  if (!sum || !out || !r) return;
+  const filtered = ['kind', 'site', 'rule', 'ip', 'q'].some(k => f[k] && f[k] !== 'any');
+  const span = WAF_EV_HOURS[f.hours] ? WAF_EV_HOURS[f.hours].toLowerCase() : `last ${f.hours} hours`;
+  const n = r.total.toLocaleString();
+  let s = r.total ? `${n} ${filtered ? 'matching ' : ''}event${r.total === 1 ? '' : 's'} in the ${span}` : '';
+  if (r.total > r.limit) s += ` · showing ${(r.offset + 1).toLocaleString()}–${Math.min(r.offset + r.events.length, r.total).toLocaleString()}`;
+  if (r.oldest && r.from && r.oldest > r.from.slice(0, 10)) s += ` · events are kept from ${new Date(r.oldest + 'T00:00:00Z').toLocaleDateString()} onward`;
+  if (r.capped && r.capped.length) s += ` · ⚠ daily limit reached on ${r.capped.join(', ')} — later events that day were only counted`;
+  const pager = r.total > r.limit ? ` <button class="btn-secondary btn-xs" ${r.offset ? '' : 'disabled'} onclick="wafEvPage(-1)">‹ Newer</button>
+    <button class="btn-secondary btn-xs" ${r.offset + r.events.length < r.total ? '' : 'disabled'} onclick="wafEvPage(1)">Older ›</button>` : '';
+  sum.innerHTML = esc(s) + pager;
+  if (!r.events.length) {
+    out.innerHTML = `<div style="font-size:.82rem;color:var(--text-dim)">${filtered ? 'No events match these filters.' : `No events in the ${esc(span)}.`}</div>`;
+    return;
+  }
+  const pick = (patch, text, title) => `<a href="#" onclick='wafEvFilter(${esc(JSON.stringify(patch))});return false' title="${esc(title)}" style="color:inherit;text-decoration:underline dotted">${esc(text)}</a>`;
+  out.innerHTML = `<div style="overflow-x:auto;max-height:520px;overflow-y:auto"><table class="cve-table"><thead><tr><th>When</th><th>Site</th><th>Client</th><th>Request</th><th>Status</th><th>Rules</th><th></th></tr></thead><tbody>${
+    r.events.map((e, i) => `<tr><td style="white-space:nowrap" title="${esc(new Date(e.at).toLocaleString())}">${esc(rlAgo(e.at))}</td>
+      <td class="mono" style="font-size:.74rem">${e.host ? pick({ site: e.host }, e.host, 'Only this site') : '—'}</td>
+      <td class="mono" style="font-size:.74rem">${e.ip ? pick({ ip: e.ip }, e.ip, 'Only this client') : '—'}</td>
+      <td class="mono" style="font-size:.74rem;word-break:break-all">${esc(e.method)} ${esc(e.path)}</td>
+      <td>${e.status === 403 && e.anomaly ? '<span class="badge badge-danger">403 blocked</span>' : e.anomaly ? `<span class="badge badge-warn">would block</span> <span class="mono">${e.status}</span>` : `<span class="mono">${e.status}</span>`}</td>
+      <td style="font-size:.74rem">${e.rules.filter(x => !['949110', '959100', '980170', '980130'].includes(x.id)).map(x => `<div><span class="mono">${pick({ rule: x.id }, x.id, 'Only this rule')}</span> ${esc(x.msg)}${x.data ? `<div style="color:var(--text-dim);word-break:break-all">${esc(x.data)}</div>` : ''}</div>`).join('') || '<span style="color:var(--text-dim)">anomaly score only</span>'}</td>
+      <td><button class="btn-secondary btn-xs op-only" onclick="wafExOpen(${i})">Exclude…</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 
 async function wafEnable(on) {
@@ -4020,7 +4128,7 @@ async function wafRulesSave() {
 // exclusion builder
 let _wafEx = null;
 function wafExOpen(i) {
-  const e = S.waf.events[i];
+  const e = S.wafEv.res.events[i];
   const rules = e.rules.filter(r => !['949110', '959100', '980170', '980130'].includes(r.id));
   if (!rules.length) { toast('Only the anomaly-score rule matched here — nothing specific to exclude', 'info'); return; }
   wafExShow({ host: e.host, path: e.path, rules, req: `${e.method} ${e.path} on ${e.host || 'unknown host'}` });
